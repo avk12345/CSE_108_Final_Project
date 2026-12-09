@@ -1,0 +1,240 @@
+const express = require("express");
+const session = require("express-session");
+const bcrypt = require("bcryptjs");
+const db = require("./db");
+const { syncIncidents } = require("./sync");
+
+const app = express();
+app.set("trust proxy", 1); // needed when hosted behind a proxy (Render etc.)
+app.use(express.json());
+app.use(
+  session({
+    secret: process.env.SESSION_SECRET || "dev-secret-change-me",
+    resave: false,
+    saveUninitialized: false,
+    cookie: { httpOnly: true, sameSite: "lax", secure: "auto", maxAge: 7 * 24 * 60 * 60 * 1000 },
+  })
+);
+app.use(express.static("public")); // the front end lives in /public
+
+// Use this on any route that needs a logged-in user
+function requireLogin(req, res, next) {
+  if (!req.session.userId) return res.status(401).json({ error: "Please log in first." });
+  next();
+}
+
+// accounts
+
+app.post("/api/register", (req, res) => {
+  const { username, password } = req.body;
+  if (typeof username !== "string" || !/^[A-Za-z0-9_]{3,20}$/.test(username)) {
+    return res.status(400).json({ error: "Username must be 3-20 letters, numbers or underscores." });
+  }
+  if (typeof password !== "string" || password.length < 8 || password.length > 72) {
+    return res.status(400).json({ error: "Password must be 8-72 characters." });
+  }
+  if (db.prepare("SELECT id FROM users WHERE username = ?").get(username)) {
+    return res.status(409).json({ error: "That username is taken." });
+  }
+
+  // bcrypt makes a random salt, mixes it into the password and hashes it
+  // The salt is stored inside the hash string
+  const hash = bcrypt.hashSync(password, 10);
+  const result = db.prepare("INSERT INTO users (username, password_hash) VALUES (?, ?)").run(username, hash);
+
+  req.session.userId = result.lastInsertRowid;
+  res.status(201).json({ id: result.lastInsertRowid, username });
+});
+
+app.post("/api/login", (req, res) => {
+  const { username, password } = req.body;
+  const user = db.prepare("SELECT * FROM users WHERE username = ?").get(String(username));
+
+  // compare rehashes the typed password with the salt from the stored hash
+  if (!user || !bcrypt.compareSync(String(password), user.password_hash)) {
+    return res.status(401).json({ error: "Wrong username or password." }); // same message for both on purpose
+  }
+  req.session.userId = user.id;
+  res.json({ id: user.id, username: user.username });
+});
+
+app.post("/api/logout", (req, res) => {
+  req.session.destroy(() => res.json({ ok: true }));
+});
+
+// Returns null if not logged in
+app.get("/api/me", (req, res) => {
+  const user = req.session.userId
+    ? db.prepare("SELECT id, username FROM users WHERE id = ?").get(req.session.userId)
+    : null;
+  res.json({ user: user || null });
+});
+
+app.get("/api/preferences", requireLogin, (req, res) => {
+  const row = db.prepare("SELECT filters FROM preferences WHERE user_id = ?").get(req.session.userId);
+  res.json({ filters: row ? JSON.parse(row.filters) : null });
+});
+
+app.put("/api/preferences", requireLogin, (req, res) => {
+  const filters = JSON.stringify(req.body.filters || {});
+  db.prepare("INSERT OR REPLACE INTO preferences (user_id, filters) VALUES (?, ?)").run(req.session.userId, filters);
+  res.json({ ok: true });
+});
+
+// 
+
+// GET /api/incidents?days=30&category=Assault,Burglary&area=3
+app.get("/api/incidents", (req, res) => {
+  const days = Number(req.query.days) || 30;
+  const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+
+  let sql = `SELECT i.id, i.occurred_at, i.category, i.description, i.lat, i.lng, a.name AS area
+             FROM incidents i JOIN areas a ON a.id = i.area_id
+             WHERE i.occurred_at >= ?`;
+  const params = [since];
+
+  if (req.query.category) {
+    const cats = String(req.query.category).split(",");
+    sql += ` AND i.category IN (${cats.map(() => "?").join(",")})`;
+    params.push(...cats);
+  }
+  if (req.query.area) {
+    sql += " AND i.area_id = ?";
+    params.push(Number(req.query.area));
+  }
+  sql += " ORDER BY i.occurred_at DESC LIMIT 3000";
+
+  res.json(db.prepare(sql).all(...params));
+});
+
+// GET /api/categories -> list for the filter checkboxes
+app.get("/api/categories", (req, res) => {
+  const rows = db.prepare("SELECT category FROM incidents GROUP BY category ORDER BY COUNT(*) DESC").all();
+  res.json(rows.map((r) => r.category));
+});
+
+// GET /api/areas -> every neighborhood with its incident count, a centre point and post count
+app.get("/api/areas", (req, res) => {
+  const since = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString();
+  const rows = db
+    .prepare(
+      `SELECT a.id, a.name, COUNT(i.id) AS incidents, AVG(i.lat) AS lat, AVG(i.lng) AS lng,
+              (SELECT COUNT(*) FROM posts p WHERE p.area_id = a.id) AS posts
+       FROM areas a LEFT JOIN incidents i ON i.area_id = a.id AND i.occurred_at >= ?
+       GROUP BY a.id ORDER BY a.name`
+    )
+    .all(since);
+  res.json(rows);
+});
+
+// GET /api/areas/:id/stats -> incidents by category (for a chart)
+app.get("/api/areas/:id/stats", (req, res) => {
+  const area = db.prepare("SELECT * FROM areas WHERE id = ?").get(req.params.id);
+  if (!area) return res.status(404).json({ error: "Area not found." });
+  const byCategory = db
+    .prepare("SELECT category, COUNT(*) AS count FROM incidents WHERE area_id = ? GROUP BY category ORDER BY count DESC")
+    .all(area.id);
+  res.json({ area, byCategory });
+});
+
+// forum
+
+// All posts in one neighborhood's forum
+app.get("/api/areas/:id/posts", (req, res) => {
+  const posts = db
+    .prepare(
+      `SELECT p.id, p.title, p.body, p.created_at, u.username,
+              (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) AS comment_count
+       FROM posts p JOIN users u ON u.id = p.user_id
+       WHERE p.area_id = ? ORDER BY p.id DESC`
+    )
+    .all(req.params.id);
+  res.json(posts);
+});
+
+app.post("/api/areas/:id/posts", requireLogin, (req, res) => {
+  const { title, body } = req.body;
+  if (!title || !body || title.length > 150 || body.length > 3000) {
+    return res.status(400).json({ error: "Title (max 150) and body (max 3000) are required." });
+  }
+  if (!db.prepare("SELECT id FROM areas WHERE id = ?").get(req.params.id)) {
+    return res.status(404).json({ error: "Area not found." });
+  }
+  const result = db
+    .prepare("INSERT INTO posts (area_id, user_id, title, body) VALUES (?, ?, ?, ?)")
+    .run(req.params.id, req.session.userId, title, body);
+  res.status(201).json({ id: result.lastInsertRowid });
+});
+
+// One post with its comments
+app.get("/api/posts/:id", (req, res) => {
+  const post = db
+    .prepare(
+      `SELECT p.id, p.area_id, p.title, p.body, p.created_at, u.username
+       FROM posts p JOIN users u ON u.id = p.user_id WHERE p.id = ?`
+    )
+    .get(req.params.id);
+  if (!post) return res.status(404).json({ error: "Post not found." });
+
+  post.comments = db
+    .prepare(
+      `SELECT c.id, c.body, c.created_at, u.username,
+              COALESCE((SELECT SUM(value) FROM votes WHERE comment_id = c.id), 0) AS score,
+              COALESCE((SELECT value FROM votes WHERE comment_id = c.id AND user_id = ?), 0) AS my_vote
+       FROM comments c JOIN users u ON u.id = c.user_id
+       WHERE c.post_id = ? ORDER BY score DESC, c.id`
+    )
+    .all(req.session.userId || 0, post.id);
+  res.json(post);
+});
+
+app.post("/api/posts/:id/comments", requireLogin, (req, res) => {
+  const { body } = req.body;
+  if (!body || body.length > 2000) return res.status(400).json({ error: "Comment (max 2000) is required." });
+  if (!db.prepare("SELECT id FROM posts WHERE id = ?").get(req.params.id)) {
+    return res.status(404).json({ error: "Post not found." });
+  }
+  const result = db
+    .prepare("INSERT INTO comments (post_id, user_id, body) VALUES (?, ?, ?)")
+    .run(req.params.id, req.session.userId, body);
+  res.status(201).json({ id: result.lastInsertRowid });
+});
+
+// Vote on a comment: body { value: 1 } or { value: -1 } or { value: 0 } to remove your vote
+app.put("/api/comments/:id/vote", requireLogin, (req, res) => {
+  const { value } = req.body;
+  if (![1, -1, 0].includes(value)) return res.status(400).json({ error: "value must be 1, -1 or 0." });
+  if (!db.prepare("SELECT id FROM comments WHERE id = ?").get(req.params.id)) {
+    return res.status(404).json({ error: "Comment not found." });
+  }
+
+  if (value === 0) {
+    db.prepare("DELETE FROM votes WHERE user_id = ? AND comment_id = ?").run(req.session.userId, req.params.id);
+  } else {
+    db.prepare("INSERT OR REPLACE INTO votes (user_id, comment_id, value) VALUES (?, ?, ?)").run(
+      req.session.userId,
+      req.params.id,
+      value
+    );
+  }
+  const { score } = db.prepare("SELECT COALESCE(SUM(value), 0) AS score FROM votes WHERE comment_id = ?").get(req.params.id);
+  res.json({ score });
+});
+
+// start
+
+if (require.main === module) {
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => console.log(`Server running at http://localhost:${PORT}`));
+
+  // Load crime data on startup if we have none or it is more than a day old
+  const newest = db.prepare("SELECT MAX(occurred_at) AS newest FROM incidents").get().newest;
+  const stale = !newest || Date.now() - new Date(newest).getTime() > 2 * 24 * 60 * 60 * 1000;
+  if (stale) {
+    syncIncidents()
+      .then((n) => console.log(`Loaded ${n} incidents from the SFPD API`))
+      .catch((e) => console.log("Could not load incidents:", e.message));
+  }
+}
+
+module.exports = app;

@@ -1,0 +1,8 @@
+# Dependencies Node JS.
+# Needs Node.js 20 or newer: https://nodejs.org
+# Install the server packages with:
+#   npm install express express-session bcryptjs better-sqlite3
+
+# Will create a package.json so everyone will have same versions
+
+# Leaflet 1.9.x            # map

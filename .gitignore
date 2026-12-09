@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Node project
+node_modules/
+app.db*
+.DS_Store
+Thumbs.db
