@@ -1,53 +1,146 @@
-# CSE 108 Final Project — Interactive Crime & Safety Map
+# CSE 108 Final Project — SF Crime & Safety Map
 
-A full-stack web application that plots official crime data and community-submitted incident reports on an interactive map, complete with hashed/salted user authentication, category filtering, and saved user map preferences.
+A full-stack web application that plots recent San Francisco Police Department (SFPD) incident reports on an interactive Leaflet map, paired with salted-password user accounts, multi-view saved map presets, and per-neighborhood discussion forums.
+
+## Table of Contents
+
+- [Tech Stack](#tech-stack)
+- [Project Structure](#project-structure)
+- [Frontend Architecture (`public/`)](#frontend-architecture-public)
+- [Backend & Database Architecture](#backend--database-architecture)
+- [Database Schema (`db.js`)](#database-schema-dbjs)
+- [API Reference (`server.js`)](#api-reference-serverjs)
+- [Running Locally](#running-locally)
+- [Environment Variables](#environment-variables)
 
 ## Tech Stack
-* **Frontend:** HTML, CSS, Vanilla JavaScript, Leaflet.js (OpenStreetMap)
-* **Backend:** Python, Flask, SQLAlchemy, Werkzeug Security
 
-## Planned Project Structure
+- **Frontend:** HTML5, CSS3, Vanilla JavaScript, Leaflet `1.9.4` (OpenStreetMap tiles, Canvas marker renderer)
+- **Backend:** Node.js (CommonJS), Express `5.3`, `express-session`, `bcryptjs`, `better-sqlite3`
+- **Database:** SQLite (`app.db`) with foreign-key enforcement enabled
+- **External Data Source:** San Francisco Open Data — SFPD Incident Reports API (`wg3w-h783`)
+
+## Project Structure
+
 ```text
 CSE_108_Final_Project/
-├── app.py              # Flask routes (Auth + /api/incidents + /api/preferences)
-├── models.py           # SQLAlchemy User and Incident tables
-├── seed.py             # Script to populate initial crime CSV records
-├── requirements.txt    # Python dependencies (flask, flask-sqlalchemy, werkzeug)
-├── templates/
-│   └── index.html      # Main map and sidebar UI
-└── static/
-    ├── map.js          # Leaflet map rendering, filters, and fetch() handoffs
-    └── style.css       # Custom layout and sidebar styling
+├── db.js               # Initializes SQLite (app.db), foreign keys, tables, and indexes
+├── server.js           # Express server: auth, SFPD queries, preferences, forum CRUD & voting
+├── sync.js             # Pulls the last 30 days of geolocated SFPD reports into SQLite
+├── package.json        # Node dependencies and start script
+├── package-lock.json   # Locked dependency tree
+├── requirements.txt    # Early Node/Leaflet setup notes
+└── public/
+    ├── index.html      # Sidebar and full-height map layout (Account, Filters, Forum)
+    └── map.js          # Leaflet map rendering, smooth panning, filter sync, and forum CRUD UI
 ```
 
-## API Endpoints & Task Split
-* **Authentication (`POST /api/signup`, `POST /api/login`, `POST /api/logout`) — Leo**
-  * User registration and login using hashed/salted passwords (`werkzeug.security`) and Flask sessions.
-* **Database, Seeding & Incident API (`models.py`, `seed.py`, `GET`/`POST /api/incidents`, `POST /api/preferences`) — Daniel**
-  * SQLAlchemy models, initial crime CSV seeding, and database query/insert endpoints.
-* **Map & Frontend UI (`templates/index.html`, `static/map.js`, `static/style.css`) — Anish**
-  * Leaflet.js map rendering, category filtering, click-to-drop-pin reporting, and user profile map sync.
+## Frontend Architecture (`public/`)
 
-## Added on 12/8 
-# Crime Map Forum: database, server and sync
+The frontend is served statically from `public/` by Express and uses a two-column layout: a `370px` scrollable sidebar alongside a full-height Leaflet map (`#map`).
 
-Database + salted-password part of the project. The front end (map and forum pages) goes in a `public/` folder,
-which `server.js` already serves. Dependencies are listed in `requirements.txt`/ will be in the json.
+### 1. Interactive SFPD Map & Filtering
 
-## Files
+- **Multi-Filter Controls:** Users can filter plotted incidents by timeframe (`Last 30 Days`, `Last 14 Days`, `Last 7 Days`), crime category, and SF neighborhood.
+- **Neighborhood Metadata:** The neighborhood dropdown displays each area's 30-day incident count alongside its active forum post count (for example, `Marina (42 · 2 posts)`).
+- **Canvas Marker Rendering:** The map initializes with `preferCanvas: true` so up to 3,000 `L.circleMarker` points draw on a single HTML5 `<canvas>` rather than thousands of individual SVG DOM elements. Clicking any marker opens a popup showing the crime category, description, neighborhood, and incident date.
+- **Smooth Camera Transitions & Anti-Jitter Logic:**
+  - Switching neighborhoods, crime categories, timeframes, or saved views smoothly transitions the viewport using `map.flyTo()` and `map.flyToBounds()` (configured with `duration: 1.0` and `easeLinearity: 0.25`) instead of hard-snapping on cross-city jumps.
+  - The OpenStreetMap tile layer uses `keepBuffer: 4` and `updateWhenIdle: false` to keep nearby tiles cached and avoid blank gray flashes during cross-city pans.
+  - A deadzone guard (`zoomDelta < 0.05 && pixelDist < 4`) skips animation entirely when switching between two views at the same coordinates and zoom level, preventing in-place micro-stutter. Short same-zoom adjustments (`pixelDist < 150`) use a smooth lateral `map.panTo()` without a zoom-out arc.
+  - `map.stop()` cancels in-progress flights before starting a new one, and an incrementing `incidentsRequestId` counter discards out-of-order `/api/incidents` responses when clicking rapidly.
+- **Ordered Startup:** On page load, `Promise.all([loadCategories(), loadAreas()])` resolves before checking `/api/me`, ensuring all filter `<option>` elements exist before applying user state or loading incidents.
 
-| File | What it does |
-|---|---|
-| `db.js` | Creates the SQLite database (`app.db`) and its tables: users, areas, incidents, posts, comments, votes, preferences |
-| `server.js` | Express server: sign up / login / logout, map data, forum posts, comments and votes |
-| `sync.js` | Copies the last 30 days of SFPD incident reports from the city's open data API into the database |
+### 2. Accounts & Multi-View Saved Maps
 
-## How passwords are salted and hashed
+- **Session-Aware UI:** On startup and after login/registration/logout, `updateAuthUI()` toggles logged-out and logged-in views without reloading the page. `normalizeUser()` accepts both `{ user: { id, username } }` (from `/api/me`) and flat `{ id, username }` payloads (from `/api/login` and `/api/register`).
+- **Saved Map Presets:** Signed-in users can save multiple named views via `PUT /api/preferences`. Each preset stores its custom name (or an auto-generated `<Area> (<Category>)` label), `days`, `category`, `area`, `areaName`, map center (`lat`, `lng`), and `zoom`. Users can load or delete individual presets from the sidebar at any time.
 
-- **Sign up** (`server.js`, `POST /api/register`): `bcrypt.hashSync(password, 10)` creates a new random **salt**,
-  mixes it into the password and hashes it slowly on purpose.
-- Only the hash is stored, in `users.password_hash` (`db.js`). The salt is part of the hash string, so two users
-  with the same password get different hashes.
-- **Login** (`POST /api/login`): `bcrypt.compareSync` hashes the typed password with the stored salt and compares.
-  A wrong username and a wrong password give the same error message.
-- After login the user id is kept in a session cookie (`express-session`).
+### 3. Neighborhood Discussion Forum
+
+- **Per-Neighborhood Threads:** Selecting a neighborhood displays its discussion board, lets signed-in users publish new safety alerts/posts, and keeps open comment threads expanded across auth state changes.
+- **Collapsible Comments & Voting:** Clicking `Comments (N)` toggles a post's reply thread open or closed, refreshes the live count, and lets signed-in users post replies or cast `+1` / `-1` votes.
+- **Dynamic Ownership Controls:** `isOwner()` dynamically compares the currently signed-in user against each post and comment's `user_id` (falling back to a trimmed, case-insensitive `username` check). Inline **Edit** and **Delete** controls render strictly for the signed-in author—for any registered account—without hardcoding usernames.
+- **Safe Client Requests & Rendering:** `escapeHTML()` sanitizes user-submitted titles, post bodies, comments, and preset names before injecting markup, `sendJSON()` safely handles empty/`204` responses, and dynamic `GET` requests pass `{ cache: "no-store" }` to avoid stale data. Creating or deleting a post also refreshes the neighborhood dropdown post counts.
+
+## Backend & Database Architecture
+
+### Password Salting, Hashing & Sessions (`server.js`)
+
+- **Registration (`POST /api/register`):** Validates usernames (`/^[A-Za-z0-9_]{3,20}$/`) and passwords (`8`–`72` characters), rejects duplicate usernames (`409`), and hashes passwords with `bcrypt.hashSync(password, 10)`. A unique random salt is generated per user and stored inside the resulting hash in `users.password_hash`.
+- **Login (`POST /api/login`):** Uses `bcrypt.compareSync()` to hash the submitted password with the stored salt and compare digests. Invalid usernames and wrong passwords intentionally return the same `401` error (`Wrong username or password.`).
+- **Sessions:** Authenticated sessions store `req.session.userId` via `express-session` using an `httpOnly`, `sameSite: "lax"`, `secure: "auto"` cookie with a 7-day `maxAge` and `trust proxy` enabled for reverse-proxy deployments (such as Render).
+- **Authorization Middleware & Ownership Checks:** Protected endpoints use `requireLogin` (`401` if unauthenticated). All `PUT` and `DELETE` routes for posts and comments verify `row.user_id === req.session.userId` on the server and return `403 Forbidden` on mismatch.
+
+### SFPD Open Data Sync (`sync.js`)
+
+- Queries `[https://data.sf.gov/resource/wg3w-h783.json](https://data.sf.gov/resource/wg3w-h783.json)` using SoQL for the last 30 days of reports that include both coordinates (`latitude`) and an `analysis_neighborhood` (up to `10,000` rows).
+- Runs inside a single SQLite transaction (`db.transaction`) that inserts new neighborhoods (`INSERT OR IGNORE`), upserts incidents (`INSERT OR REPLACE`), and deletes incidents older than 30 days.
+- Triggered automatically on server startup whenever `incidents` is empty or the newest stored `occurred_at` timestamp is more than 2 days old. It can also be run manually with `node sync.js`.
+
+## Database Schema (`db.js`)
+
+`db.js` opens `app.db` (or `process.env.DB_FILE`), enables `PRAGMA foreign_keys = ON`, and creates seven tables:
+
+| Table | Key Columns | Purpose |
+| :--- | :--- | :--- |
+| `users` | `id` (PK), `username` (`UNIQUE COLLATE NOCASE`), `password_hash` | Registered accounts and salted bcrypt hashes |
+| `areas` | `id` (PK), `name` (`UNIQUE`) | SF neighborhoods (one discussion forum per area) |
+| `incidents` | `id` (PK), `occurred_at` (indexed), `category`, `description`, `lat`, `lng`, `area_id` (FK) | Cached 30-day SFPD incident reports |
+| `posts` | `id` (PK), `area_id` (FK), `user_id` (FK), `title`, `body`, `created_at` | Neighborhood forum alerts and posts |
+| `comments` | `id` (PK), `post_id` (FK), `user_id` (FK), `body`, `created_at` | Replies attached to forum posts |
+| `votes` | `user_id` (FK), `comment_id` (FK), `value` — PK `(user_id, comment_id)` | One `+1` or `-1` vote per user per comment |
+| `preferences` | `user_id` (PK, FK), `filters` (JSON text) | Per-user saved map view presets |
+
+Because `foreign_keys = ON` is active without `ON DELETE CASCADE`, `DELETE /api/posts/:id` runs in a transaction that removes child comment `votes`, then child `comments`, and finally the `posts` row.
+
+## API Reference (`server.js`)
+
+| Category | Method & Endpoint | Auth | Description |
+| :--- | :--- | :--- | :--- |
+| Auth | `POST /api/register` | Public | Register user, hash password with bcrypt, start session (`201`) |
+| Auth | `POST /api/login` | Public | Verify credentials and start session (`200` / `401`) |
+| Auth | `POST /api/logout` | Public | Destroy active session (`200`) |
+| Auth | `GET /api/me` | Public | Return `{ user: { id, username } }` or `{ user: null }` |
+| Preferences | `GET /api/preferences` | Login | Return `{ filters }` for the logged-in user |
+| Preferences | `PUT /api/preferences` | Login | Save updated `{ filters }` JSON for the logged-in user |
+| Map Data | `GET /api/incidents` | Public | Filter incidents via `?days=30&category=...&area=...` (max 3,000 rows) |
+| Map Data | `GET /api/categories` | Public | List crime categories ordered by incident count descending |
+| Map Data | `GET /api/areas` | Public | List areas with 30-day incident count, average `lat`/`lng`, and post count |
+| Map Data | `GET /api/areas/:id/stats` | Public | Return `{ area, byCategory }` counts for one neighborhood |
+| Forum | `GET /api/areas/:id/posts` | Public | List posts for an area with `user_id`, `username`, and `comment_count` |
+| Forum | `POST /api/areas/:id/posts` | Login | Create a post (`title` max 150 chars, `body` max 3,000 chars) |
+| Forum | `GET /api/posts/:id` | Public | Fetch one post and its comments with `user_id`, `score`, and `my_vote` |
+| Forum | `PUT /api/posts/:id` | Owner | Update `title` and `body` of your own post (`403` if not author) |
+| Forum | `DELETE /api/posts/:id` | Owner | Transactionally delete your own post, its comments, and their votes |
+| Forum | `POST /api/posts/:id/comments` | Login | Add a comment (`body` max 2,000 chars) to a post |
+| Forum | `PUT /api/comments/:id` | Owner | Update `body` of your own comment (`403` if not author) |
+| Forum | `DELETE /api/comments/:id` | Owner | Delete your own comment and its votes (`403` if not author) |
+| Forum | `PUT /api/comments/:id/vote` | Login | Set comment vote (`{ value: 1 }`, `-1`, or `0` to clear) and return `{ score }` |
+
+## Running Locally
+
+Requires **Node.js 22+** (required by `better-sqlite3@13.2.0`; tested on Node `v24`).
+
+```bash
+git clone https://github.com/avk12345/CSE_108_Final_Project.git
+cd CSE_108_Final_Project
+npm install
+npm start
+```
+
+Open `http://localhost:3000` in your browser. On the first launch, the server creates `app.db` automatically and syncs the last 30 days of SFPD incident reports.
+
+To manually refresh incident data at any time:
+
+```bash
+node sync.js
+```
+
+## Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `PORT` | `3000` | Port Express listens on |
+| `DB_FILE` | `app.db` | Path to the SQLite database file |
+| `SESSION_SECRET` | `dev-secret-change-me` | Secret used to sign `express-session` cookies (set a strong value in production) |

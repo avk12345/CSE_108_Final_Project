@@ -1,0 +1,673 @@
+// 1. Helpers: JSON requests, HTML escaping, user normalization, ownership checks
+function sendJSON(url, method, data = null) {
+  const options = {
+    method,
+    credentials: 'same-origin'
+  };
+
+  if (data !== null && method !== 'DELETE') {
+    options.headers = { 'Content-Type': 'application/json' };
+    options.body = JSON.stringify(data);
+  }
+
+  return fetch(url, options).then(res =>
+    res.text().then(text => {
+      let body = {};
+      if (text) {
+        try {
+          body = JSON.parse(text);
+        } catch {
+          body = { error: text };
+        }
+      }
+      return { ok: res.ok, status: res.status, body };
+    })
+  );
+}
+
+function escapeHTML(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function normalizeUser(payload) {
+  if (!payload) return null;
+  const candidate = payload.user !== undefined ? payload.user : payload;
+  if (!candidate || typeof candidate !== 'object') return null;
+  const id = candidate.id ?? candidate.user_id ?? candidate.userId;
+  const username = candidate.username ?? candidate.name;
+  if (!username && id === undefined) return null;
+  return { ...candidate, id, username };
+}
+
+function isOwner(item) {
+  if (!currentUser || !item) return false;
+
+  const myId = currentUser.id ?? currentUser.user_id ?? currentUser.userId;
+  const itemUserId = item.user_id ?? item.userId ?? item.author_id;
+  if (myId !== undefined && myId !== null && itemUserId !== undefined && itemUserId !== null) {
+    return String(myId) === String(itemUserId);
+  }
+
+  const myName = String(currentUser.username || '').trim().toLowerCase();
+  const authorName = String(item.username ?? item.author ?? '').trim().toLowerCase();
+  return Boolean(myName && authorName && myName === authorName);
+}
+
+// 2. Initialize Leaflet 1.9.4 map with Canvas rendering & smooth flight helpers
+const SF_COORDS = [37.7749, -122.4194];
+const SF_DEFAULT_ZOOM = 12;
+const FLY_OPTIONS = {
+  animate: true,
+  duration: 1.0,
+  easeLinearity: 0.25
+};
+
+const map = L.map('map', {
+  preferCanvas: true,
+  zoomAnimation: true,
+  fadeAnimation: true
+}).setView(SF_COORDS, SF_DEFAULT_ZOOM);
+
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '&copy; OpenStreetMap contributors',
+  keepBuffer: 4,
+  updateWhenIdle: false
+}).addTo(map);
+
+const markersLayer = L.layerGroup().addTo(map);
+let savedViews = [];
+let currentUser = null;
+let incidentsRequestId = 0;
+
+function smoothFlyTo(lat, lng, zoom = 14) {
+  const targetLat = Number(lat);
+  const targetLng = Number(lng);
+  const targetZoom = Number(zoom);
+  if (!Number.isFinite(targetLat) || !Number.isFinite(targetLng)) return;
+
+  const currentZoom = map.getZoom();
+  const finalZoom = Number.isFinite(targetZoom) ? targetZoom : 14;
+  const zoomDelta = Math.abs(finalZoom - currentZoom);
+  const pixelDist = map
+    .project(map.getCenter(), finalZoom)
+    .distanceTo(map.project([targetLat, targetLng], finalZoom));
+
+  // Already at this region and zoom: skip animation completely
+  if (zoomDelta < 0.05 && pixelDist < 4) return;
+
+  map.stop();
+
+  // Short same-zoom adjustment: slide smoothly without a zoom-out arc
+  if (zoomDelta < 0.05 && pixelDist < 150) {
+    map.panTo([targetLat, targetLng], { animate: true, duration: 0.4 });
+    return;
+  }
+
+  map.flyTo([targetLat, targetLng], finalZoom, FLY_OPTIONS);
+}
+
+function smoothFlyToBounds(incidents, maxZoom = 14) {
+  if (!incidents.length) return;
+
+  if (incidents.length === 1) {
+    smoothFlyTo(incidents[0].lat, incidents[0].lng, maxZoom);
+    return;
+  }
+
+  const bounds = L.latLngBounds(incidents.map(item => [Number(item.lat), Number(item.lng)]));
+  if (!bounds.isValid()) return;
+
+  const center = bounds.getCenter();
+  if (bounds.getNorthEast().equals(bounds.getSouthWest())) {
+    smoothFlyTo(center.lat, center.lng, maxZoom);
+    return;
+  }
+
+  const fitZoom = Math.min(map.getBoundsZoom(bounds, false, L.point(80, 80)), maxZoom);
+  smoothFlyTo(center.lat, center.lng, fitZoom);
+}
+
+function getSelectedAreaTarget() {
+  const select = document.getElementById('area-filter');
+  const opt = select.selectedOptions[0];
+  if (opt && opt.dataset.lat !== undefined && opt.dataset.lng !== undefined) {
+    const lat = Number(opt.dataset.lat);
+    const lng = Number(opt.dataset.lng);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      return { lat, lng, zoom: 14 };
+    }
+  }
+  return { lat: SF_COORDS[0], lng: SF_COORDS[1], zoom: SF_DEFAULT_ZOOM };
+}
+
+// 3. Populate dropdowns
+function loadCategories() {
+  return fetch('/api/categories', { cache: 'no-store' })
+    .then(res => res.json())
+    .then(categories => {
+      const select = document.getElementById('category-filter');
+      categories.forEach(cat => {
+        const opt = document.createElement('option');
+        opt.value = cat;
+        opt.textContent = cat;
+        select.appendChild(opt);
+      });
+    });
+}
+
+function loadAreas(keepSelectedId = null) {
+  return fetch('/api/areas', { cache: 'no-store' })
+    .then(res => res.json())
+    .then(areas => {
+      const select = document.getElementById('area-filter');
+      select.innerHTML = '<option value="">All Neighborhoods</option>';
+      areas.forEach(area => {
+        const opt = document.createElement('option');
+        opt.value = area.id;
+        const postBadge = area.posts > 0 ? ` · ${area.posts} post${area.posts > 1 ? 's' : ''}` : '';
+        opt.textContent = `${area.name} (${area.incidents}${postBadge})`;
+        opt.dataset.name = area.name;
+        if (area.lat !== null && area.lat !== undefined && area.lng !== null && area.lng !== undefined) {
+          opt.dataset.lat = area.lat;
+          opt.dataset.lng = area.lng;
+        }
+        select.appendChild(opt);
+      });
+      if (keepSelectedId) select.value = keepSelectedId;
+    });
+}
+
+// 4. Plot SFPD incidents matching days, category, and neighborhood
+function loadIncidents({ fitToResults = false } = {}) {
+  const requestId = ++incidentsRequestId;
+  const days = document.getElementById('days-filter').value;
+  const category = document.getElementById('category-filter').value;
+  const area = document.getElementById('area-filter').value;
+
+  const params = new URLSearchParams({ days });
+  if (category) params.append('category', category);
+  if (area) params.append('area', area);
+
+  fetch(`/api/incidents?${params.toString()}`, { cache: 'no-store' })
+    .then(res => res.json())
+    .then(incidents => {
+      // Discard outdated responses if the user switched filters/views again
+      if (requestId !== incidentsRequestId) return;
+
+      markersLayer.clearLayers();
+      const validIncidents = Array.isArray(incidents)
+        ? incidents.filter(item => Number.isFinite(Number(item.lat)) && Number.isFinite(Number(item.lng)))
+        : [];
+
+      validIncidents.forEach(item => {
+        const marker = L.circleMarker([Number(item.lat), Number(item.lng)], {
+          radius: 6,
+          color: '#dc2626',
+          fillColor: '#ef4444',
+          fillOpacity: 0.75
+        }).bindPopup(`
+          <strong>${escapeHTML(item.category)}</strong><br>
+          ${escapeHTML(item.description)}<br>
+          <small>${escapeHTML(item.area)} • ${new Date(item.occurred_at).toLocaleDateString()}</small>
+        `);
+        markersLayer.addLayer(marker);
+      });
+
+      if (fitToResults) {
+        if (!area && !category) {
+          smoothFlyTo(SF_COORDS[0], SF_COORDS[1], SF_DEFAULT_ZOOM);
+        } else if (validIncidents.length > 0) {
+          smoothFlyToBounds(validIncidents, area ? 15 : 13);
+        } else {
+          const fallback = getSelectedAreaTarget();
+          smoothFlyTo(fallback.lat, fallback.lng, fallback.zoom);
+        }
+      }
+    });
+}
+
+// 5. Auth & Multi-View Saved Maps Dashboard
+function updateAuthUI(payload) {
+  const user = normalizeUser(payload);
+  const loggedOut = document.getElementById('logged-out-view');
+  const loggedIn = document.getElementById('logged-in-view');
+  const savedSection = document.getElementById('saved-views-section');
+  const saveHint = document.getElementById('save-login-hint');
+  const postForm = document.getElementById('post-form');
+  const forumLoginHint = document.getElementById('forum-login-hint');
+
+  if (user) {
+    currentUser = user;
+    loggedOut.style.display = 'none';
+    loggedIn.style.display = 'block';
+    savedSection.style.display = 'block';
+    saveHint.style.display = 'none';
+    postForm.style.display = 'block';
+    forumLoginHint.style.display = 'none';
+    document.getElementById('current-user-label').textContent = user.username || '';
+    loadSavedPreferences();
+  } else {
+    currentUser = null;
+    loggedOut.style.display = 'block';
+    loggedIn.style.display = 'none';
+    savedSection.style.display = 'none';
+    saveHint.style.display = 'block';
+    postForm.style.display = 'none';
+    forumLoginHint.style.display = 'block';
+    savedViews = [];
+  }
+
+  const activeArea = document.getElementById('area-filter').value;
+  if (activeArea) loadForumPosts(activeArea);
+}
+
+function handleAuth(endpoint) {
+  const username = document.getElementById('auth-username').value.trim();
+  const password = document.getElementById('auth-password').value;
+
+  if (!username || !password) {
+    alert('Enter both username and password.');
+    return;
+  }
+
+  sendJSON(endpoint, 'POST', { username, password }).then(res => {
+    if (!res.ok) {
+      alert(res.body.error || 'Authentication failed.');
+      return;
+    }
+    document.getElementById('auth-password').value = '';
+    updateAuthUI(res.body);
+  });
+}
+
+function applyView(view) {
+  document.getElementById('days-filter').value = view.days || '30';
+  document.getElementById('category-filter').value = view.category || '';
+  document.getElementById('area-filter').value = view.area || '';
+  loadForumPosts(view.area || '');
+
+  if (Number.isFinite(Number(view.lat)) && Number.isFinite(Number(view.lng))) {
+    smoothFlyTo(view.lat, view.lng, view.zoom || 13);
+  } else {
+    const fallback = getSelectedAreaTarget();
+    smoothFlyTo(fallback.lat, fallback.lng, fallback.zoom);
+  }
+
+  loadIncidents({ fitToResults: false });
+}
+
+function renderSavedViews() {
+  const list = document.getElementById('saved-views-list');
+  if (!savedViews.length) {
+    list.innerHTML = '<small>No saved map views yet.</small>';
+    return;
+  }
+
+  list.innerHTML = savedViews.map((v, idx) => `
+    <div class="saved-card">
+      <strong style="font-size: 0.9rem;">${escapeHTML(v.name)}</strong><br>
+      <small>Last ${escapeHTML(v.days)}d | ${escapeHTML(v.category || 'All Categories')} | ${escapeHTML(v.areaName || 'All SF')}</small>
+      <div class="row" style="margin-top: 6px;">
+        <button type="button" class="small-btn" style="flex-grow: 1; margin: 0;" onclick="applyView(savedViews[${idx}])">Load View</button>
+        <button type="button" class="secondary small-btn" style="margin: 0;" onclick="deleteView(${idx})">Delete</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+function deleteView(index) {
+  savedViews.splice(index, 1);
+  sendJSON('/api/preferences', 'PUT', { filters: { views: savedViews } }).then(() => {
+    renderSavedViews();
+  });
+}
+
+function loadSavedPreferences() {
+  fetch('/api/preferences', { cache: 'no-store' })
+    .then(res => (res.ok ? res.json() : {}))
+    .then(data => {
+      savedViews = (data.filters && Array.isArray(data.filters.views)) ? data.filters.views : [];
+      renderSavedViews();
+      loadIncidents({ fitToResults: false });
+    })
+    .catch(() => {
+      savedViews = [];
+      renderSavedViews();
+      loadIncidents({ fitToResults: false });
+    });
+}
+
+document.getElementById('login-btn').addEventListener('click', () => handleAuth('/api/login'));
+document.getElementById('signup-btn').addEventListener('click', () => handleAuth('/api/register'));
+
+document.getElementById('logout-btn').addEventListener('click', () => {
+  sendJSON('/api/logout', 'POST').then(() => updateAuthUI(null));
+});
+
+document.getElementById('save-prefs-btn').addEventListener('click', () => {
+  const nameInput = document.getElementById('preset-name');
+  const areaSelect = document.getElementById('area-filter');
+  const selectedOpt = areaSelect.selectedOptions[0];
+  const areaName = (selectedOpt && selectedOpt.dataset.name) ? selectedOpt.dataset.name : 'All SF';
+  const catName = document.getElementById('category-filter').value || 'All Categories';
+  const days = document.getElementById('days-filter').value;
+  const center = map.getCenter();
+
+  const newView = {
+    name: nameInput.value.trim() || `${areaName} (${catName})`,
+    days,
+    category: document.getElementById('category-filter').value,
+    area: areaSelect.value,
+    areaName,
+    lat: Number(center.lat.toFixed(6)),
+    lng: Number(center.lng.toFixed(6)),
+    zoom: map.getZoom()
+  };
+
+  savedViews.unshift(newView);
+  sendJSON('/api/preferences', 'PUT', { filters: { views: savedViews } }).then(res => {
+    if (!res.ok) {
+      alert(res.body.error || 'Log in first to save views.');
+      return;
+    }
+    nameInput.value = '';
+    renderSavedViews();
+  });
+});
+
+// 6. Neighborhood Forum: Posts (CRUD) & Comments (CRUD + Voting)
+function loadForumPosts(areaId) {
+  const forumSection = document.getElementById('forum-section');
+  const forumHint = document.getElementById('forum-hint');
+  const postsList = document.getElementById('posts-list');
+  const areaLabel = document.getElementById('forum-area-name');
+
+  const openPostIds = Array.from(document.querySelectorAll('.comment-box'))
+    .filter(box => box.style.display === 'block')
+    .map(box => Number(box.id.replace('comments-', '')));
+
+  if (!areaId) {
+    forumSection.style.display = 'none';
+    forumHint.style.display = 'block';
+    areaLabel.textContent = '';
+    return;
+  }
+
+  const select = document.getElementById('area-filter');
+  const selectedOpt = select.selectedOptions[0];
+  areaLabel.textContent = selectedOpt && selectedOpt.dataset.name ? `- ${selectedOpt.dataset.name}` : '';
+
+  forumHint.style.display = 'none';
+  forumSection.style.display = 'block';
+
+  fetch(`/api/areas/${areaId}/posts`, { cache: 'no-store' })
+    .then(res => res.json())
+    .then(posts => {
+      postsList.innerHTML = Array.isArray(posts) && posts.length
+        ? posts.map(p => {
+            const ownerButtons = isOwner(p)
+              ? `<button type="button" class="secondary small-btn" onclick="startEditPost(${p.id})">Edit</button>` +
+                `<button type="button" class="danger small-btn" onclick="deletePost(${p.id})">Delete</button>`
+              : '';
+
+            return `
+              <div class="post-item" id="post-card-${p.id}">
+                <strong id="post-title-text-${p.id}">${escapeHTML(p.title)}</strong>
+                <small>by ${escapeHTML(p.username)}</small>
+                <div class="post-body" id="post-body-text-${p.id}">${escapeHTML(p.body)}</div>
+                <div>
+                  <button type="button" id="comment-btn-${p.id}" class="secondary small-btn" onclick="toggleComments(${p.id})">
+                    Comments (${p.comment_count ?? 0})
+                  </button>
+                  ${ownerButtons}
+                </div>
+                <div id="post-edit-box-${p.id}" class="inline-edit" style="display: none;"></div>
+                <div id="comments-${p.id}" class="comment-box" style="display: none;"></div>
+              </div>
+            `;
+          }).join('')
+        : '<small>No posts in this neighborhood yet.</small>';
+
+      openPostIds.forEach(id => {
+        if (document.getElementById(`comments-${id}`)) loadComments(id);
+      });
+    });
+}
+
+function startEditPost(postId) {
+  const editBox = document.getElementById(`post-edit-box-${postId}`);
+  const titleEl = document.getElementById(`post-title-text-${postId}`);
+  const bodyEl = document.getElementById(`post-body-text-${postId}`);
+  if (!editBox || !titleEl || !bodyEl) return;
+
+  editBox.innerHTML = `
+    <input type="text" id="edit-post-title-${postId}" placeholder="Post title" />
+    <textarea id="edit-post-body-${postId}" rows="2" placeholder="Post details"></textarea>
+    <div>
+      <button type="button" class="small-btn" onclick="saveEditPost(${postId})">Save</button>
+      <button type="button" class="secondary small-btn" onclick="cancelEdit('post-edit-box-${postId}')">Cancel</button>
+    </div>
+  `;
+
+  document.getElementById(`edit-post-title-${postId}`).value = titleEl.textContent;
+  document.getElementById(`edit-post-body-${postId}`).value = bodyEl.textContent;
+  editBox.style.display = 'block';
+}
+
+function saveEditPost(postId) {
+  const title = document.getElementById(`edit-post-title-${postId}`).value.trim();
+  const body = document.getElementById(`edit-post-body-${postId}`).value.trim();
+  if (!title || !body) {
+    alert('Title and post body cannot be empty.');
+    return;
+  }
+
+  sendJSON(`/api/posts/${postId}`, 'PUT', { title, body }).then(res => {
+    if (!res.ok) {
+      alert(res.body.error || `Could not edit post (HTTP ${res.status}).`);
+      return;
+    }
+    const areaId = document.getElementById('area-filter').value;
+    loadForumPosts(areaId);
+  });
+}
+
+function deletePost(postId) {
+  if (!confirm('Delete this post and its comments?')) return;
+
+  sendJSON(`/api/posts/${postId}`, 'DELETE').then(res => {
+    if (!res.ok) {
+      alert(res.body.error || `Could not delete post (HTTP ${res.status}).`);
+      return;
+    }
+    const areaId = document.getElementById('area-filter').value;
+    loadAreas(areaId);
+    loadForumPosts(areaId);
+  });
+}
+
+function toggleComments(postId) {
+  const container = document.getElementById(`comments-${postId}`);
+  if (!container) return;
+
+  if (container.style.display === 'block') {
+    container.style.display = 'none';
+    return;
+  }
+  loadComments(postId);
+}
+
+function loadComments(postId) {
+  const container = document.getElementById(`comments-${postId}`);
+  if (!container) return;
+  container.style.display = 'block';
+
+  fetch(`/api/posts/${postId}`, { cache: 'no-store' })
+    .then(res => res.json())
+    .then(post => {
+      const comments = Array.isArray(post.comments) ? post.comments : [];
+      const btn = document.getElementById(`comment-btn-${postId}`);
+      if (btn) btn.textContent = `Comments (${comments.length})`;
+
+      const listHtml = comments.length
+        ? comments.map(c => {
+            const ownerButtons = isOwner(c)
+              ? `<button type="button" class="secondary small-btn" onclick="startEditComment(${c.id}, ${postId})">Edit</button>` +
+                `<button type="button" class="danger small-btn" onclick="deleteComment(${c.id}, ${postId})">Delete</button>`
+              : '';
+
+            return `
+              <div class="comment-item">
+                <strong>${escapeHTML(c.username)}:</strong>
+                <span id="comment-body-${c.id}">${escapeHTML(c.body)}</span><br>
+                <small>Score: ${c.score ?? 0}</small>
+                <button type="button" class="small-btn" onclick="voteComment(${c.id}, 1, ${postId})">Up</button>
+                <button type="button" class="secondary small-btn" onclick="voteComment(${c.id}, -1, ${postId})">Down</button>
+                ${ownerButtons}
+                <div id="comment-edit-box-${c.id}" class="inline-edit" style="display: none;"></div>
+              </div>
+            `;
+          }).join('')
+        : '<small>No comments yet.</small>';
+
+      container.innerHTML =
+        listHtml +
+        `<div class="row" style="margin-top: 6px;">` +
+        `<input type="text" id="reply-input-${postId}" placeholder="Write a comment..." style="margin-bottom: 0;" />` +
+        `<button type="button" class="small-btn" style="margin: 0;" onclick="submitComment(${postId})">Reply</button>` +
+        `</div>`;
+    });
+}
+
+function startEditComment(commentId, postId) {
+  const editBox = document.getElementById(`comment-edit-box-${commentId}`);
+  const bodyEl = document.getElementById(`comment-body-${commentId}`);
+  if (!editBox || !bodyEl) return;
+
+  editBox.innerHTML = `
+    <input type="text" id="edit-comment-input-${commentId}" placeholder="Edit your comment" />
+    <div>
+      <button type="button" class="small-btn" onclick="saveEditComment(${commentId}, ${postId})">Save</button>
+      <button type="button" class="secondary small-btn" onclick="cancelEdit('comment-edit-box-${commentId}')">Cancel</button>
+    </div>
+  `;
+
+  document.getElementById(`edit-comment-input-${commentId}`).value = bodyEl.textContent;
+  editBox.style.display = 'block';
+}
+
+function saveEditComment(commentId, postId) {
+  const body = document.getElementById(`edit-comment-input-${commentId}`).value.trim();
+  if (!body) {
+    alert('Comment cannot be empty.');
+    return;
+  }
+
+  sendJSON(`/api/comments/${commentId}`, 'PUT', { body }).then(res => {
+    if (!res.ok) {
+      alert(res.body.error || `Could not edit comment (HTTP ${res.status}).`);
+      return;
+    }
+    loadComments(postId);
+  });
+}
+
+function deleteComment(commentId, postId) {
+  if (!confirm('Delete this comment?')) return;
+
+  sendJSON(`/api/comments/${commentId}`, 'DELETE').then(res => {
+    if (!res.ok) {
+      alert(res.body.error || `Could not delete comment (HTTP ${res.status}).`);
+      return;
+    }
+    loadComments(postId);
+  });
+}
+
+function cancelEdit(elementId) {
+  const box = document.getElementById(elementId);
+  if (box) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+  }
+}
+
+function submitComment(postId) {
+  const input = document.getElementById(`reply-input-${postId}`);
+  const body = input.value.trim();
+  if (!body) return;
+
+  sendJSON(`/api/posts/${postId}/comments`, 'POST', { body }).then(res => {
+    if (!res.ok) {
+      alert(res.body.error || 'Log in to comment.');
+      return;
+    }
+    loadComments(postId);
+  });
+}
+
+function voteComment(commentId, value, postId) {
+  sendJSON(`/api/comments/${commentId}/vote`, 'PUT', { value }).then(res => {
+    if (!res.ok) {
+      alert(res.body.error || 'Log in to vote.');
+      return;
+    }
+    loadComments(postId);
+  });
+}
+
+document.getElementById('post-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+
+  const areaId = document.getElementById('area-filter').value;
+  const title = document.getElementById('post-title').value.trim();
+  const body = document.getElementById('post-body').value.trim();
+
+  sendJSON(`/api/areas/${areaId}/posts`, 'POST', { title, body }).then(res => {
+    if (!res.ok) {
+      alert(res.body.error || 'Log in to post.');
+      return;
+    }
+
+    e.target.reset();
+    loadAreas(areaId);
+    loadForumPosts(areaId);
+  });
+});
+
+// 7. Filter Listeners & Ordered Startup
+document.getElementById('days-filter').addEventListener('change', () => {
+  loadIncidents({ fitToResults: true });
+});
+
+document.getElementById('category-filter').addEventListener('change', () => {
+  loadIncidents({ fitToResults: true });
+});
+
+document.getElementById('area-filter').addEventListener('change', (e) => {
+  const areaId = e.target.value;
+  const target = getSelectedAreaTarget();
+
+  smoothFlyTo(target.lat, target.lng, target.zoom);
+  loadIncidents({ fitToResults: false });
+  loadForumPosts(areaId);
+});
+
+Promise.all([loadCategories(), loadAreas()]).then(() => {
+  fetch('/api/me', { cache: 'no-store' })
+    .then(res => (res.ok ? res.json() : null))
+    .then(data => {
+      const user = normalizeUser(data);
+      updateAuthUI(user);
+      if (!user) loadIncidents({ fitToResults: false });
+    })
+    .catch(() => {
+      updateAuthUI(null);
+      loadIncidents({ fitToResults: false });
+    });
+});

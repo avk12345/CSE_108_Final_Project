@@ -42,8 +42,8 @@ app.post("/api/register", (req, res) => {
   const hash = bcrypt.hashSync(password, 10);
   const result = db.prepare("INSERT INTO users (username, password_hash) VALUES (?, ?)").run(username, hash);
 
-  req.session.userId = result.lastInsertRowid;
-  res.status(201).json({ id: result.lastInsertRowid, username });
+  req.session.userId = Number(result.lastInsertRowid);
+  res.status(201).json({ id: req.session.userId, username });
 });
 
 app.post("/api/login", (req, res) => {
@@ -81,7 +81,7 @@ app.put("/api/preferences", requireLogin, (req, res) => {
   res.json({ ok: true });
 });
 
-// 
+// map data
 
 // GET /api/incidents?days=30&category=Assault,Burglary&area=3
 app.get("/api/incidents", (req, res) => {
@@ -143,7 +143,7 @@ app.get("/api/areas/:id/stats", (req, res) => {
 app.get("/api/areas/:id/posts", (req, res) => {
   const posts = db
     .prepare(
-      `SELECT p.id, p.title, p.body, p.created_at, u.username,
+      `SELECT p.id, p.user_id, p.title, p.body, p.created_at, u.username,
               (SELECT COUNT(*) FROM comments c WHERE c.post_id = p.id) AS comment_count
        FROM posts p JOIN users u ON u.id = p.user_id
        WHERE p.area_id = ? ORDER BY p.id DESC`
@@ -153,7 +153,8 @@ app.get("/api/areas/:id/posts", (req, res) => {
 });
 
 app.post("/api/areas/:id/posts", requireLogin, (req, res) => {
-  const { title, body } = req.body;
+  const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
+  const body = typeof req.body.body === "string" ? req.body.body.trim() : "";
   if (!title || !body || title.length > 150 || body.length > 3000) {
     return res.status(400).json({ error: "Title (max 150) and body (max 3000) are required." });
   }
@@ -170,7 +171,7 @@ app.post("/api/areas/:id/posts", requireLogin, (req, res) => {
 app.get("/api/posts/:id", (req, res) => {
   const post = db
     .prepare(
-      `SELECT p.id, p.area_id, p.title, p.body, p.created_at, u.username
+      `SELECT p.id, p.area_id, p.user_id, p.title, p.body, p.created_at, u.username
        FROM posts p JOIN users u ON u.id = p.user_id WHERE p.id = ?`
     )
     .get(req.params.id);
@@ -178,7 +179,7 @@ app.get("/api/posts/:id", (req, res) => {
 
   post.comments = db
     .prepare(
-      `SELECT c.id, c.body, c.created_at, u.username,
+      `SELECT c.id, c.user_id, c.body, c.created_at, u.username,
               COALESCE((SELECT SUM(value) FROM votes WHERE comment_id = c.id), 0) AS score,
               COALESCE((SELECT value FROM votes WHERE comment_id = c.id AND user_id = ?), 0) AS my_vote
        FROM comments c JOIN users u ON u.id = c.user_id
@@ -188,8 +189,39 @@ app.get("/api/posts/:id", (req, res) => {
   res.json(post);
 });
 
+// Edit your own post
+app.put("/api/posts/:id", requireLogin, (req, res) => {
+  const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
+  const body = typeof req.body.body === "string" ? req.body.body.trim() : "";
+  if (!title || !body || title.length > 150 || body.length > 3000) {
+    return res.status(400).json({ error: "Title (max 150) and body (max 3000) are required." });
+  }
+  const post = db.prepare("SELECT * FROM posts WHERE id = ?").get(req.params.id);
+  if (!post) return res.status(404).json({ error: "Post not found." });
+  if (post.user_id !== req.session.userId) {
+    return res.status(403).json({ error: "You can only edit your own posts." });
+  }
+  db.prepare("UPDATE posts SET title = ?, body = ? WHERE id = ?").run(title, body, req.params.id);
+  res.json({ ok: true });
+});
+
+// Delete your own post (and its comments/votes in foreign-key-safe order)
+app.delete("/api/posts/:id", requireLogin, (req, res) => {
+  const post = db.prepare("SELECT * FROM posts WHERE id = ?").get(req.params.id);
+  if (!post) return res.status(404).json({ error: "Post not found." });
+  if (post.user_id !== req.session.userId) {
+    return res.status(403).json({ error: "You can only delete your own posts." });
+  }
+  db.transaction((postId) => {
+    db.prepare("DELETE FROM votes WHERE comment_id IN (SELECT id FROM comments WHERE post_id = ?)").run(postId);
+    db.prepare("DELETE FROM comments WHERE post_id = ?").run(postId);
+    db.prepare("DELETE FROM posts WHERE id = ?").run(postId);
+  })(req.params.id);
+  res.json({ ok: true });
+});
+
 app.post("/api/posts/:id/comments", requireLogin, (req, res) => {
-  const { body } = req.body;
+  const body = typeof req.body.body === "string" ? req.body.body.trim() : "";
   if (!body || body.length > 2000) return res.status(400).json({ error: "Comment (max 2000) is required." });
   if (!db.prepare("SELECT id FROM posts WHERE id = ?").get(req.params.id)) {
     return res.status(404).json({ error: "Post not found." });
@@ -219,6 +251,33 @@ app.put("/api/comments/:id/vote", requireLogin, (req, res) => {
   }
   const { score } = db.prepare("SELECT COALESCE(SUM(value), 0) AS score FROM votes WHERE comment_id = ?").get(req.params.id);
   res.json({ score });
+});
+
+// Edit your own comment
+app.put("/api/comments/:id", requireLogin, (req, res) => {
+  const body = typeof req.body.body === "string" ? req.body.body.trim() : "";
+  if (!body || body.length > 2000) {
+    return res.status(400).json({ error: "Comment (max 2000) is required." });
+  }
+  const comment = db.prepare("SELECT * FROM comments WHERE id = ?").get(req.params.id);
+  if (!comment) return res.status(404).json({ error: "Comment not found." });
+  if (comment.user_id !== req.session.userId) {
+    return res.status(403).json({ error: "You can only edit your own comments." });
+  }
+  db.prepare("UPDATE comments SET body = ? WHERE id = ?").run(body, req.params.id);
+  res.json({ ok: true });
+});
+
+// Delete your own comment
+app.delete("/api/comments/:id", requireLogin, (req, res) => {
+  const comment = db.prepare("SELECT * FROM comments WHERE id = ?").get(req.params.id);
+  if (!comment) return res.status(404).json({ error: "Comment not found." });
+  if (comment.user_id !== req.session.userId) {
+    return res.status(403).json({ error: "You can only delete your own comments." });
+  }
+  db.prepare("DELETE FROM votes WHERE comment_id = ?").run(req.params.id);
+  db.prepare("DELETE FROM comments WHERE id = ?").run(req.params.id);
+  res.json({ ok: true });
 });
 
 // start

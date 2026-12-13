@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>SF Crime Map & Neighborhood Forum</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" />
+
+  <style>
+    * {
+      box-sizing: border-box;
+      font-family: system-ui, sans-serif;
+    }
+
+    body {
+      margin: 0;
+      display: flex;
+      height: 100vh;
+      color: #1f2937;
+    }
+
+    #sidebar {
+      width: 370px;
+      padding: 16px;
+      background: #f9fafb;
+      border-right: 1px solid #e5e7eb;
+      overflow-y: auto;
+    }
+
+    #map {
+      flex-grow: 1;
+      height: 100%;
+    }
+
+    .card {
+      background: #fff;
+      border: 1px solid #e5e7eb;
+      border-radius: 8px;
+      padding: 12px;
+      margin-bottom: 14px;
+    }
+
+    h2,
+    h3 {
+      margin: 0 0 8px 0;
+      font-size: 1rem;
+    }
+
+    input,
+    select,
+    textarea,
+    button {
+      width: 100%;
+      padding: 8px;
+      margin-bottom: 8px;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+    }
+
+    button {
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    button.secondary {
+      background: #4b5563;
+    }
+
+    button.danger {
+      background: #dc2626;
+    }
+
+    button.small-btn {
+      width: auto;
+      padding: 4px 8px;
+      font-size: 0.8rem;
+      margin: 4px 4px 0 0;
+    }
+
+    .row {
+      display: flex;
+      gap: 8px;
+    }
+
+    .saved-card {
+      border: 1px solid #e5e7eb;
+      border-radius: 6px;
+      padding: 8px;
+      margin-bottom: 6px;
+      background: #f9fafb;
+    }
+
+    .post-item {
+      border-top: 1px solid #e5e7eb;
+      padding: 10px 0;
+      font-size: 0.9rem;
+    }
+
+    .post-body {
+      margin: 4px 0;
+      white-space: pre-wrap;
+    }
+
+    .comment-box {
+      margin-top: 8px;
+      padding-left: 10px;
+      border-left: 2px solid #d1d5db;
+    }
+
+    .comment-item {
+      margin-bottom: 8px;
+      font-size: 0.85rem;
+    }
+
+    .inline-edit {
+      margin-top: 6px;
+      padding: 8px;
+      background: #f9fafb;
+      border: 1px solid #e5e7eb;
+      border-radius: 6px;
+    }
+
+    .inline-edit input,
+    .inline-edit textarea {
+      margin-bottom: 6px;
+      font-size: 0.85rem;
+    }
+
+    small {
+      color: #6b7280;
+    }
+  </style>
+</head>
+
+<body>
+  <div id="sidebar">
+    <h2 style="font-size: 1.2rem;">SF Crime & Safety Map</h2>
+
+    <!-- 1. AUTHENTICATION -->
+    <div class="card">
+      <h3>Account</h3>
+
+      <div id="logged-out-view">
+        <input type="text" id="auth-username" placeholder="Username (3-20 chars)" />
+        <input type="password" id="auth-password" placeholder="Password (min 8 chars)" />
+        <div class="row">
+          <button type="button" id="login-btn">Log In</button>
+          <button type="button" id="signup-btn" class="secondary">Register</button>
+        </div>
+      </div>
+
+      <div id="logged-in-view" style="display: none;">
+        <p style="margin: 0 0 8px 0;">
+          Signed in as <strong id="current-user-label"></strong>
+        </p>
+        <button type="button" id="logout-btn" class="secondary">Log Out</button>
+      </div>
+    </div>
+
+    <!-- 2. MAP FILTERS & MULTI-VIEW SAVED DASHBOARD -->
+    <div class="card">
+      <h3>Map Filters</h3>
+
+      <label for="days-filter"><small>Timeframe</small></label>
+      <select id="days-filter">
+        <option value="30">Last 30 Days</option>
+        <option value="14">Last 14 Days</option>
+        <option value="7">Last 7 Days</option>
+      </select>
+
+      <label for="category-filter"><small>Crime Category</small></label>
+      <select id="category-filter">
+        <option value="">All Categories</option>
+      </select>
+
+      <label for="area-filter"><small>Neighborhood (shows crime & post counts)</small></label>
+      <select id="area-filter">
+        <option value="">All Neighborhoods</option>
+      </select>
+
+      <!-- Unlocked only when logged in -->
+      <div id="saved-views-section" style="display: none; margin-top: 10px; border-top: 1px solid #e5e7eb; padding-top: 10px;">
+        <label for="preset-name"><small>My Saved Maps</small></label>
+        <div class="row">
+          <input type="text" id="preset-name" placeholder="Name this view (optional)" style="margin-bottom: 0;" />
+          <button type="button" id="save-prefs-btn" style="width: auto; margin-bottom: 0;">Save</button>
+        </div>
+        <div id="saved-views-list" style="margin-top: 10px;"></div>
+      </div>
+
+      <small id="save-login-hint">Log in above to save multiple custom map views to your profile.</small>
+    </div>
+
+    <!-- 3. NEIGHBORHOOD FORUM -->
+    <div class="card">
+      <h3>
+        Neighborhood Discussion
+        <span id="forum-area-name" style="color: #2563eb;"></span>
+      </h3>
+
+      <small id="forum-hint">Select a neighborhood above to view or post alerts.</small>
+
+      <div id="forum-section" style="display: none; margin-top: 8px;">
+        <small id="forum-login-hint" style="display: block; margin-bottom: 8px;">
+          Log in above to post alerts, comment, or vote.
+        </small>
+
+        <form id="post-form" style="display: none;">
+          <input type="text" id="post-title" placeholder="Alert / Post Title" required />
+          <textarea id="post-body" rows="2" placeholder="Share local safety info..." required></textarea>
+          <button type="submit">Post to Neighborhood</button>
+        </form>
+
+        <div id="posts-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <div id="map"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="map.js?v=3"></script>
+</body>
+</html>

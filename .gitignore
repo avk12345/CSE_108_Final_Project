@@ -227,3 +227,7 @@ node_modules/
 app.db*
 .DS_Store
 Thumbs.db
+node_modules/
+app.db
+*.db-wal
+*.db-shm

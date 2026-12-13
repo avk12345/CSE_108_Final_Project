@@ -1,0 +1,28 @@
+{
+  "name": "cse_108_final_project",
+  "version": "1.0.0",
+  "description": "A full-stack web application that plots official crime data and community-submitted incident reports on an interactive map, complete with hashed/salted user authentication, category filtering, and saved user map preferences.",
+  "main": "db.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "start": "node server.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/avk12345/CSE_108_Final_Project.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/avk12345/CSE_108_Final_Project/issues"
+  },
+  "homepage": "https://github.com/avk12345/CSE_108_Final_Project#readme",
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "better-sqlite3": "^13.2.0",
+    "express": "^5.3.0",
+    "express-session": "^1.19.0"
+  }
+}
