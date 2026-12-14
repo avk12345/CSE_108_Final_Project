@@ -2,6 +2,8 @@
 
 A full-stack web application that plots recent San Francisco Police Department (SFPD) incident reports on an interactive Leaflet map, paired with salted-password user accounts, multi-view saved map presets, and per-neighborhood discussion forums.
 
+**Live Site:** [https://crimemap.danielnotes.stream](https://crimemap.danielnotes.stream)
+
 ## Table of Contents
 
 - [Tech Stack](#tech-stack)
@@ -18,6 +20,7 @@ A full-stack web application that plots recent San Francisco Police Department (
 - **Frontend:** HTML5, CSS3, Vanilla JavaScript, Leaflet `1.9.4` (OpenStreetMap tiles, Canvas marker renderer)
 - **Backend:** Node.js (CommonJS), Express `5.3`, `express-session`, `bcryptjs`, `better-sqlite3`
 - **Database:** SQLite (`app.db`) with foreign-key enforcement enabled
+- **Hosting:** Deployed live on Cloudflare (`crimemap.danielnotes.stream`)
 - **External Data Source:** San Francisco Open Data — SFPD Incident Reports API (`wg3w-h783`)
 
 ## Project Structure
@@ -42,7 +45,7 @@ The frontend is served statically from `public/` by Express and uses a two-colum
 ### 1. Interactive SFPD Map & Filtering
 
 - **Multi-Filter Controls:** Users can filter plotted incidents by timeframe (`Last 30 Days`, `Last 14 Days`, `Last 7 Days`), crime category, and SF neighborhood.
-- **Neighborhood Metadata:** The neighborhood dropdown displays each area's 30-day incident count alongside its active forum post count (for example, `Marina (42 · 2 posts)`).
+- **Neighborhood Metadata & Live Incident Count:** The neighborhood dropdown displays each area's 30-day incident count alongside its active forum post count (for example, `Marina (42 · 2 posts)`), while a live status line (`#incident-count`) below the filters displays the exact count of currently plotted incidents—or clearly states when zero incidents match the active filter combination.
 - **Canvas Marker Rendering:** The map initializes with `preferCanvas: true` so up to 3,000 `L.circleMarker` points draw on a single HTML5 `<canvas>` rather than thousands of individual SVG DOM elements. Clicking any marker opens a popup showing the crime category, description, neighborhood, and incident date.
 - **Smooth Camera Transitions & Anti-Jitter Logic:**
   - Switching neighborhoods, crime categories, timeframes, or saved views smoothly transitions the viewport using `map.flyTo()` and `map.flyToBounds()` (configured with `duration: 1.0` and `easeLinearity: 0.25`) instead of hard-snapping on cross-city jumps.
@@ -53,28 +56,29 @@ The frontend is served statically from `public/` by Express and uses a two-colum
 
 ### 2. Accounts & Multi-View Saved Maps
 
-- **Session-Aware UI:** On startup and after login/registration/logout, `updateAuthUI()` toggles logged-out and logged-in views without reloading the page. `normalizeUser()` accepts both `{ user: { id, username } }` (from `/api/me`) and flat `{ id, username }` payloads (from `/api/login` and `/api/register`).
-- **Saved Map Presets:** Signed-in users can save multiple named views via `PUT /api/preferences`. Each preset stores its custom name (or an auto-generated `<Area> (<Category>)` label), `days`, `category`, `area`, `areaName`, map center (`lat`, `lng`), and `zoom`. Users can load or delete individual presets from the sidebar at any time.
+- **Session-Aware UI & Inline Validation:** On startup and after login/registration/logout, `updateAuthUI()` toggles logged-out and logged-in views without reloading the page. `normalizeUser()` accepts both `{ user: { id, username } }` (from `/api/me`) and flat `{ id, username }` payloads (from `/api/login` and `/api/register`). Missing fields, length/character violations, unregistered usernames, and wrong passwords display inline inside `#auth-error` instead of browser `alert()` popups, with `Enter`-key login support and temporary button disabling while requests are in flight.
+- **Saved Map Presets & Duplicate Prevention:** Signed-in users can save multiple named views via `PUT /api/preferences` (supporting `Enter`-key submission). Each preset stores its custom name (or an auto-generated `<Area> (<Category>)` label), `days`, `category`, `area`, `areaName`, map center (`lat`, `lng`), and `zoom`. Before saving, the client checks existing presets by `(days, category, area)`—ignoring custom names—and displays an inline warning in `#save-view-error` if that filter combination is already saved.
 
 ### 3. Neighborhood Discussion Forum
 
 - **Per-Neighborhood Threads:** Selecting a neighborhood displays its discussion board, lets signed-in users publish new safety alerts/posts, and keeps open comment threads expanded across auth state changes.
-- **Collapsible Comments & Voting:** Clicking `Comments (N)` toggles a post's reply thread open or closed, refreshes the live count, and lets signed-in users post replies or cast `+1` / `-1` votes.
+- **Collapsible Comments & Toggleable Voting:** Clicking `Comments (N)` toggles a post's reply thread open or closed, refreshes the live count, and lets signed-in users post replies (with `Enter`-key support) or cast `+1` / `-1` votes. Active votes are highlighted (`.vote-active`), and clicking an already-active `Up` or `Down` button again sends `value: 0` to clear the vote.
 - **Dynamic Ownership Controls:** `isOwner()` dynamically compares the currently signed-in user against each post and comment's `user_id` (falling back to a trimmed, case-insensitive `username` check). Inline **Edit** and **Delete** controls render strictly for the signed-in author—for any registered account—without hardcoding usernames.
-- **Safe Client Requests & Rendering:** `escapeHTML()` sanitizes user-submitted titles, post bodies, comments, and preset names before injecting markup, `sendJSON()` safely handles empty/`204` responses, and dynamic `GET` requests pass `{ cache: "no-store" }` to avoid stale data. Creating or deleting a post also refreshes the neighborhood dropdown post counts.
+- **Safe Client Requests & Rendering:** `escapeHTML()` sanitizes user-submitted titles, post bodies, comments, preset names, and inline error banners before injecting markup, `sendJSON()` safely handles empty/`204` responses, and dynamic `GET` requests pass `{ cache: "no-store" }` to avoid stale data. Creating or deleting a post also refreshes the neighborhood dropdown post counts.
 
 ## Backend & Database Architecture
 
-### Password Salting, Hashing & Sessions (`server.js`)
+### Password Salting, Hashing, Validation & Sessions (`server.js`)
 
-- **Registration (`POST /api/register`):** Validates usernames (`/^[A-Za-z0-9_]{3,20}$/`) and passwords (`8`–`72` characters), rejects duplicate usernames (`409`), and hashes passwords with `bcrypt.hashSync(password, 10)`. A unique random salt is generated per user and stored inside the resulting hash in `users.password_hash`.
-- **Login (`POST /api/login`):** Uses `bcrypt.compareSync()` to hash the submitted password with the stored salt and compare digests. Invalid usernames and wrong passwords intentionally return the same `401` error (`Wrong username or password.`).
-- **Sessions:** Authenticated sessions store `req.session.userId` via `express-session` using an `httpOnly`, `sameSite: "lax"`, `secure: "auto"` cookie with a 7-day `maxAge` and `trust proxy` enabled for reverse-proxy deployments (such as Render).
-- **Authorization Middleware & Ownership Checks:** Protected endpoints use `requireLogin` (`401` if unauthenticated). All `PUT` and `DELETE` routes for posts and comments verify `row.user_id === req.session.userId` on the server and return `403 Forbidden` on mismatch.
+- **Shared Field Validation:** Both `POST /api/register` and `POST /api/login` run `validateAuthFields()` to trim usernames and check username format (`/^[A-Za-z0-9_]{3,20}$/`) and password length (`8`–`72` characters), returning `400` with detailed field-level error messages when inputs are missing or out of bounds.
+- **Registration (`POST /api/register`):** Rejects duplicate usernames (`409`) and hashes passwords with `bcrypt.hashSync(password, 10)`. A unique random salt is generated per user and stored inside the resulting hash in `users.password_hash`.
+- **Login (`POST /api/login`):** Looks up the username first—returning `404` with a prompt to register if the account does not exist—then uses `bcrypt.compareSync()` to verify the password against the stored salted hash, returning `401` on an invalid password.
+- **Sessions:** Authenticated sessions store `req.session.userId` via `express-session` using an `httpOnly`, `sameSite: "lax"`, `secure: "auto"` cookie with a 7-day `maxAge` and `trust proxy` enabled for reverse-proxy deployments (such as Cloudflare and Render).
+- **Authorization & Duplicate-View Enforcement:** Protected endpoints use `requireLogin` (`401` if unauthenticated). All `PUT` and `DELETE` routes for posts and comments verify `row.user_id === req.session.userId` on the server and return `403 Forbidden` on mismatch. `PUT /api/preferences` also checks incoming saved map views by `(days, category, area)` and returns `409 Conflict` when adding a duplicate filter combination, while still allowing deletion of existing entries.
 
 ### SFPD Open Data Sync (`sync.js`)
 
-- Queries `[https://data.sf.gov/resource/wg3w-h783.json](https://data.sf.gov/resource/wg3w-h783.json)` using SoQL for the last 30 days of reports that include both coordinates (`latitude`) and an `analysis_neighborhood` (up to `10,000` rows).
+- Queries `https://data.sf.gov/resource/wg3w-h783.json` using SoQL for the last 30 days of reports that include both coordinates (`latitude`) and an `analysis_neighborhood` (up to `10,000` rows).
 - Runs inside a single SQLite transaction (`db.transaction`) that inserts new neighborhoods (`INSERT OR IGNORE`), upserts incidents (`INSERT OR REPLACE`), and deletes incidents older than 30 days.
 - Triggered automatically on server startup whenever `incidents` is empty or the newest stored `occurred_at` timestamp is more than 2 days old. It can also be run manually with `node sync.js`.
 
@@ -98,12 +102,12 @@ Because `foreign_keys = ON` is active without `ON DELETE CASCADE`, `DELETE /api/
 
 | Category | Method & Endpoint | Auth | Description |
 | :--- | :--- | :--- | :--- |
-| Auth | `POST /api/register` | Public | Register user, hash password with bcrypt, start session (`201`) |
-| Auth | `POST /api/login` | Public | Verify credentials and start session (`200` / `401`) |
+| Auth | `POST /api/register` | Public | Validate fields, hash password with bcrypt, start session (`201` / `400` / `409`) |
+| Auth | `POST /api/login` | Public | Validate fields, check user existence (`404`), verify bcrypt password (`200` / `401`) |
 | Auth | `POST /api/logout` | Public | Destroy active session (`200`) |
 | Auth | `GET /api/me` | Public | Return `{ user: { id, username } }` or `{ user: null }` |
 | Preferences | `GET /api/preferences` | Login | Return `{ filters }` for the logged-in user |
-| Preferences | `PUT /api/preferences` | Login | Save updated `{ filters }` JSON for the logged-in user |
+| Preferences | `PUT /api/preferences` | Login | Save updated `{ filters }` JSON; rejects duplicate `(days, category, area)` views (`409`) |
 | Map Data | `GET /api/incidents` | Public | Filter incidents via `?days=30&category=...&area=...` (max 3,000 rows) |
 | Map Data | `GET /api/categories` | Public | List crime categories ordered by incident count descending |
 | Map Data | `GET /api/areas` | Public | List areas with 30-day incident count, average `lat`/`lng`, and post count |
@@ -123,7 +127,7 @@ Because `foreign_keys = ON` is active without `ON DELETE CASCADE`, `DELETE /api/
 Requires **Node.js 22+** (required by `better-sqlite3@13.2.0`; tested on Node `v24`).
 
 ```bash
-git clone https://github.com/avk12345/CSE_108_Final_Project.git
+git clone [https://github.com/avk12345/CSE_108_Final_Project.git](https://github.com/avk12345/CSE_108_Final_Project.git)
 cd CSE_108_Final_Project
 npm install
 npm start
