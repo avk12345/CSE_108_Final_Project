@@ -5,7 +5,7 @@ const db = require("./db");
 const { syncIncidents } = require("./sync");
 
 const app = express();
-app.set("trust proxy", 1); // needed when hosted behind a proxy (Render etc.)
+app.set("trust proxy", 1); // needed when hosted behind a proxy (Cloudflare, Render, etc.)
 app.use(express.json());
 app.use(
   session({
@@ -23,37 +23,83 @@ function requireLogin(req, res, next) {
   next();
 }
 
+// Detailed field validation shared by /api/register and /api/login
+function validateAuthFields(username, password) {
+  const errors = [];
+  const cleanUser = typeof username === "string" ? username.trim() : "";
+  const cleanPass = typeof password === "string" ? password : "";
+
+  if (!cleanUser) {
+    errors.push("Missing username. Please enter a username (3-20 characters).");
+  } else if (cleanUser.length < 3) {
+    errors.push(`Username is too short (${cleanUser.length}/3 minimum characters).`);
+  } else if (cleanUser.length > 20) {
+    errors.push(`Username is too long (${cleanUser.length}/20 maximum characters).`);
+  } else if (!/^[A-Za-z0-9_]+$/.test(cleanUser)) {
+    errors.push("Username can only contain letters, numbers, and underscores.");
+  }
+
+  if (!cleanPass) {
+    errors.push("Missing password. Please enter a password (at least 8 characters).");
+  } else if (cleanPass.length < 8) {
+    errors.push(`Password is too short (${cleanPass.length}/8 minimum characters).`);
+  } else if (cleanPass.length > 72) {
+    errors.push(`Password is too long (${cleanPass.length}/72 maximum characters).`);
+  }
+
+  return { cleanUser, cleanPass, errors };
+}
+
+// Normalized filter fingerprint for duplicate saved-map detection (ignores custom name)
+function getSavedViewKey(view) {
+  const days = String(view && view.days ? view.days : "30").trim();
+  const category = String(view && view.category ? view.category : "").trim().toLowerCase();
+  const area = String(view && view.area ? view.area : "").trim();
+  return `${days}|${category}|${area}`;
+}
+
 // accounts
 
 app.post("/api/register", (req, res) => {
-  const { username, password } = req.body;
-  if (typeof username !== "string" || !/^[A-Za-z0-9_]{3,20}$/.test(username)) {
-    return res.status(400).json({ error: "Username must be 3-20 letters, numbers or underscores." });
+  const body = req.body || {};
+  const { cleanUser, cleanPass, errors } = validateAuthFields(body.username, body.password);
+  if (errors.length) {
+    return res.status(400).json({ error: errors.join(" "), errors });
   }
-  if (typeof password !== "string" || password.length < 8 || password.length > 72) {
-    return res.status(400).json({ error: "Password must be 8-72 characters." });
-  }
-  if (db.prepare("SELECT id FROM users WHERE username = ?").get(username)) {
-    return res.status(409).json({ error: "That username is taken." });
+  if (db.prepare("SELECT id FROM users WHERE username = ?").get(cleanUser)) {
+    return res.status(409).json({
+      error: "That username is already taken. Click Log In or choose a different username.",
+    });
   }
 
   // bcrypt makes a random salt, mixes it into the password and hashes it
   // The salt is stored inside the hash string
-  const hash = bcrypt.hashSync(password, 10);
-  const result = db.prepare("INSERT INTO users (username, password_hash) VALUES (?, ?)").run(username, hash);
+  const hash = bcrypt.hashSync(cleanPass, 10);
+  const result = db.prepare("INSERT INTO users (username, password_hash) VALUES (?, ?)").run(cleanUser, hash);
 
   req.session.userId = Number(result.lastInsertRowid);
-  res.status(201).json({ id: req.session.userId, username });
+  res.status(201).json({ id: req.session.userId, username: cleanUser });
 });
 
 app.post("/api/login", (req, res) => {
-  const { username, password } = req.body;
-  const user = db.prepare("SELECT * FROM users WHERE username = ?").get(String(username));
+  const body = req.body || {};
+  const { cleanUser, cleanPass, errors } = validateAuthFields(body.username, body.password);
+  if (errors.length) {
+    return res.status(400).json({ error: errors.join(" "), errors });
+  }
+
+  const user = db.prepare("SELECT * FROM users WHERE username = ?").get(cleanUser);
+  if (!user) {
+    return res.status(404).json({
+      error: `The username "${cleanUser}" doesn't exist yet. Please click Register to create an account.`,
+    });
+  }
 
   // compare rehashes the typed password with the salt from the stored hash
-  if (!user || !bcrypt.compareSync(String(password), user.password_hash)) {
-    return res.status(401).json({ error: "Wrong username or password." }); // same message for both on purpose
+  if (!bcrypt.compareSync(cleanPass, user.password_hash)) {
+    return res.status(401).json({ error: "Invalid password for this username. Please try again." });
   }
+
   req.session.userId = user.id;
   res.json({ id: user.id, username: user.username });
 });
@@ -76,7 +122,42 @@ app.get("/api/preferences", requireLogin, (req, res) => {
 });
 
 app.put("/api/preferences", requireLogin, (req, res) => {
-  const filters = JSON.stringify(req.body.filters || {});
+  const incomingFilters =
+    req.body && typeof req.body.filters === "object" && req.body.filters !== null ? req.body.filters : {};
+
+  if (Array.isArray(incomingFilters.views)) {
+    const existingRow = db.prepare("SELECT filters FROM preferences WHERE user_id = ?").get(req.session.userId);
+    let existingViews = [];
+    if (existingRow) {
+      try {
+        const parsed = JSON.parse(existingRow.filters);
+        if (parsed && Array.isArray(parsed.views)) existingViews = parsed.views;
+      } catch {
+        existingViews = [];
+      }
+    }
+
+    // Enforce uniqueness whenever adding/keeping views, while still allowing deletions of older duplicates
+    if (incomingFilters.views.length >= existingViews.length) {
+      const seen = new Map();
+      for (const view of incomingFilters.views) {
+        const key = getSavedViewKey(view);
+        if (seen.has(key)) {
+          const existing = seen.get(key);
+          const days = String(view && view.days ? view.days : "30").trim();
+          const catName = (view && view.category) || "All Categories";
+          const areaName = (view && view.areaName) || "All SF";
+          const existingName = (existing && existing.name) || `${areaName} (${catName})`;
+          return res.status(409).json({
+            error: `A saved map for "Last ${days}d | ${catName} | ${areaName}" already exists as "${existingName}". Change the timeframe, category, or neighborhood to save a new view.`,
+          });
+        }
+        seen.set(key, view);
+      }
+    }
+  }
+
+  const filters = JSON.stringify(incomingFilters);
   db.prepare("INSERT OR REPLACE INTO preferences (user_id, filters) VALUES (?, ?)").run(req.session.userId, filters);
   res.json({ ok: true });
 });
@@ -107,7 +188,7 @@ app.get("/api/incidents", (req, res) => {
   res.json(db.prepare(sql).all(...params));
 });
 
-// GET /api/categories -> list for the filter checkboxes
+// GET /api/categories -> list for the filter dropdown
 app.get("/api/categories", (req, res) => {
   const rows = db.prepare("SELECT category FROM incidents GROUP BY category ORDER BY COUNT(*) DESC").all();
   res.json(rows.map((r) => r.category));
@@ -153,8 +234,9 @@ app.get("/api/areas/:id/posts", (req, res) => {
 });
 
 app.post("/api/areas/:id/posts", requireLogin, (req, res) => {
-  const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
-  const body = typeof req.body.body === "string" ? req.body.body.trim() : "";
+  const reqBody = req.body || {};
+  const title = typeof reqBody.title === "string" ? reqBody.title.trim() : "";
+  const body = typeof reqBody.body === "string" ? reqBody.body.trim() : "";
   if (!title || !body || title.length > 150 || body.length > 3000) {
     return res.status(400).json({ error: "Title (max 150) and body (max 3000) are required." });
   }
@@ -164,7 +246,7 @@ app.post("/api/areas/:id/posts", requireLogin, (req, res) => {
   const result = db
     .prepare("INSERT INTO posts (area_id, user_id, title, body) VALUES (?, ?, ?, ?)")
     .run(req.params.id, req.session.userId, title, body);
-  res.status(201).json({ id: result.lastInsertRowid });
+  res.status(201).json({ id: Number(result.lastInsertRowid) });
 });
 
 // One post with its comments
@@ -191,8 +273,9 @@ app.get("/api/posts/:id", (req, res) => {
 
 // Edit your own post
 app.put("/api/posts/:id", requireLogin, (req, res) => {
-  const title = typeof req.body.title === "string" ? req.body.title.trim() : "";
-  const body = typeof req.body.body === "string" ? req.body.body.trim() : "";
+  const reqBody = req.body || {};
+  const title = typeof reqBody.title === "string" ? reqBody.title.trim() : "";
+  const body = typeof reqBody.body === "string" ? reqBody.body.trim() : "";
   if (!title || !body || title.length > 150 || body.length > 3000) {
     return res.status(400).json({ error: "Title (max 150) and body (max 3000) are required." });
   }
@@ -221,7 +304,8 @@ app.delete("/api/posts/:id", requireLogin, (req, res) => {
 });
 
 app.post("/api/posts/:id/comments", requireLogin, (req, res) => {
-  const body = typeof req.body.body === "string" ? req.body.body.trim() : "";
+  const reqBody = req.body || {};
+  const body = typeof reqBody.body === "string" ? reqBody.body.trim() : "";
   if (!body || body.length > 2000) return res.status(400).json({ error: "Comment (max 2000) is required." });
   if (!db.prepare("SELECT id FROM posts WHERE id = ?").get(req.params.id)) {
     return res.status(404).json({ error: "Post not found." });
@@ -229,12 +313,12 @@ app.post("/api/posts/:id/comments", requireLogin, (req, res) => {
   const result = db
     .prepare("INSERT INTO comments (post_id, user_id, body) VALUES (?, ?, ?)")
     .run(req.params.id, req.session.userId, body);
-  res.status(201).json({ id: result.lastInsertRowid });
+  res.status(201).json({ id: Number(result.lastInsertRowid) });
 });
 
 // Vote on a comment: body { value: 1 } or { value: -1 } or { value: 0 } to remove your vote
 app.put("/api/comments/:id/vote", requireLogin, (req, res) => {
-  const { value } = req.body;
+  const value = Number((req.body || {}).value);
   if (![1, -1, 0].includes(value)) return res.status(400).json({ error: "value must be 1, -1 or 0." });
   if (!db.prepare("SELECT id FROM comments WHERE id = ?").get(req.params.id)) {
     return res.status(404).json({ error: "Comment not found." });
@@ -255,7 +339,8 @@ app.put("/api/comments/:id/vote", requireLogin, (req, res) => {
 
 // Edit your own comment
 app.put("/api/comments/:id", requireLogin, (req, res) => {
-  const body = typeof req.body.body === "string" ? req.body.body.trim() : "";
+  const reqBody = req.body || {};
+  const body = typeof reqBody.body === "string" ? reqBody.body.trim() : "";
   if (!body || body.length > 2000) {
     return res.status(400).json({ error: "Comment (max 2000) is required." });
   }
@@ -286,7 +371,7 @@ if (require.main === module) {
   const PORT = process.env.PORT || 3000;
   app.listen(PORT, () => console.log(`Server running at http://localhost:${PORT}`));
 
-  // Load crime data on startup if we have none or it is more than a day old
+  // Load crime data on startup if we have none or it is more than 2 days old
   const newest = db.prepare("SELECT MAX(occurred_at) AS newest FROM incidents").get().newest;
   const stale = !newest || Date.now() - new Date(newest).getTime() > 2 * 24 * 60 * 60 * 1000;
   if (stale) {

@@ -58,7 +58,42 @@ function isOwner(item) {
   return Boolean(myName && authorName && myName === authorName);
 }
 
-// 2. Initialize Leaflet 1.9.4 map with Canvas rendering & smooth flight helpers
+function showInlineError(elementId, messages) {
+  const box = document.getElementById(elementId);
+  if (!box) return;
+
+  const list = Array.isArray(messages) ? messages.filter(Boolean) : (messages ? [messages] : []);
+  if (!list.length) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+
+  box.innerHTML = list.map(msg => escapeHTML(msg)).join('<br>');
+  box.style.display = 'block';
+}
+
+function showAuthError(messages) {
+  showInlineError('auth-error', messages);
+}
+
+function showSaveViewError(messages) {
+  showInlineError('save-view-error', messages);
+}
+
+function getViewFilterKey(view) {
+  const days = String(view && view.days ? view.days : '30').trim();
+  const category = String(view && view.category ? view.category : '').trim().toLowerCase();
+  const area = String(view && view.area ? view.area : '').trim();
+  return `${days}|${category}|${area}`;
+}
+
+function findDuplicateView(candidateView, list = savedViews) {
+  const targetKey = getViewFilterKey(candidateView);
+  return list.find(existing => getViewFilterKey(existing) === targetKey) || null;
+}
+
+// 2. Initialize Leaflet 1.9.4 map with Canvas rendering & anti-jitter flight helpers
 const SF_COORDS = [37.7749, -122.4194];
 const SF_DEFAULT_ZOOM = 12;
 const FLY_OPTIONS = {
@@ -97,7 +132,7 @@ function smoothFlyTo(lat, lng, zoom = 14) {
     .project(map.getCenter(), finalZoom)
     .distanceTo(map.project([targetLat, targetLng], finalZoom));
 
-  // Already at this region and zoom: skip animation completely
+  // Already at this region and zoom: skip animation completely to prevent jitter
   if (zoomDelta < 0.05 && pixelDist < 4) return;
 
   map.stop();
@@ -148,7 +183,7 @@ function getSelectedAreaTarget() {
 // 3. Populate dropdowns
 function loadCategories() {
   return fetch('/api/categories', { cache: 'no-store' })
-    .then(res => res.json())
+    .then(res => (res.ok ? res.json() : []))
     .then(categories => {
       const select = document.getElementById('category-filter');
       categories.forEach(cat => {
@@ -162,7 +197,7 @@ function loadCategories() {
 
 function loadAreas(keepSelectedId = null) {
   return fetch('/api/areas', { cache: 'no-store' })
-    .then(res => res.json())
+    .then(res => (res.ok ? res.json() : []))
     .then(areas => {
       const select = document.getElementById('area-filter');
       select.innerHTML = '<option value="">All Neighborhoods</option>';
@@ -188,13 +223,14 @@ function loadIncidents({ fitToResults = false } = {}) {
   const days = document.getElementById('days-filter').value;
   const category = document.getElementById('category-filter').value;
   const area = document.getElementById('area-filter').value;
+  const countLabel = document.getElementById('incident-count');
 
   const params = new URLSearchParams({ days });
   if (category) params.append('category', category);
   if (area) params.append('area', area);
 
   fetch(`/api/incidents?${params.toString()}`, { cache: 'no-store' })
-    .then(res => res.json())
+    .then(res => (res.ok ? res.json() : []))
     .then(incidents => {
       // Discard outdated responses if the user switched filters/views again
       if (requestId !== incidentsRequestId) return;
@@ -218,6 +254,17 @@ function loadIncidents({ fitToResults = false } = {}) {
         markersLayer.addLayer(marker);
       });
 
+      if (countLabel) {
+        if (!validIncidents.length) {
+          countLabel.textContent = 'No incidents match the current filters.';
+        } else if (validIncidents.length >= 3000) {
+          countLabel.textContent = 'Showing the 3,000 most recent matching incidents.';
+        } else {
+          const n = validIncidents.length;
+          countLabel.textContent = `Showing ${n.toLocaleString()} incident${n === 1 ? '' : 's'}.`;
+        }
+      }
+
       if (fitToResults) {
         if (!area && !category) {
           smoothFlyTo(SF_COORDS[0], SF_COORDS[1], SF_DEFAULT_ZOOM);
@@ -231,8 +278,41 @@ function loadIncidents({ fitToResults = false } = {}) {
     });
 }
 
-// 5. Auth & Multi-View Saved Maps Dashboard
+// 5. Auth, Field Validation & Multi-View Saved Maps Dashboard
+function validateAuthInputs(username, password) {
+  const errors = [];
+
+  if (!username) {
+    errors.push('Missing username. Please enter a username (3-20 characters).');
+  } else if (username.length < 3) {
+    errors.push(`Username is too short (${username.length}/3 minimum characters).`);
+  } else if (username.length > 20) {
+    errors.push(`Username is too long (${username.length}/20 maximum characters).`);
+  } else if (!/^[A-Za-z0-9_]+$/.test(username)) {
+    errors.push('Username can only contain letters, numbers, and underscores.');
+  }
+
+  if (!password) {
+    errors.push('Missing password. Please enter a password (at least 8 characters).');
+  } else if (password.length < 8) {
+    errors.push(`Password is too short (${password.length}/8 minimum characters).`);
+  } else if (password.length > 72) {
+    errors.push(`Password is too long (${password.length}/72 maximum characters).`);
+  }
+
+  return errors;
+}
+
+function setAuthButtonsDisabled(disabled) {
+  const loginBtn = document.getElementById('login-btn');
+  const signupBtn = document.getElementById('signup-btn');
+  if (loginBtn) loginBtn.disabled = disabled;
+  if (signupBtn) signupBtn.disabled = disabled;
+}
+
 function updateAuthUI(payload) {
+  showAuthError(null);
+  showSaveViewError(null);
   const user = normalizeUser(payload);
   const loggedOut = document.getElementById('logged-out-view');
   const loggedIn = document.getElementById('logged-in-view');
@@ -270,22 +350,37 @@ function handleAuth(endpoint) {
   const username = document.getElementById('auth-username').value.trim();
   const password = document.getElementById('auth-password').value;
 
-  if (!username || !password) {
-    alert('Enter both username and password.');
+  const errors = validateAuthInputs(username, password);
+  if (errors.length) {
+    showAuthError(errors);
     return;
   }
 
-  sendJSON(endpoint, 'POST', { username, password }).then(res => {
-    if (!res.ok) {
-      alert(res.body.error || 'Authentication failed.');
-      return;
-    }
-    document.getElementById('auth-password').value = '';
-    updateAuthUI(res.body);
-  });
+  showAuthError(null);
+  setAuthButtonsDisabled(true);
+
+  sendJSON(endpoint, 'POST', { username, password })
+    .then(res => {
+      if (!res.ok) {
+        const serverMessages = Array.isArray(res.body.errors) && res.body.errors.length
+          ? res.body.errors
+          : (res.body.error || 'Authentication failed.');
+        showAuthError(serverMessages);
+        return;
+      }
+      document.getElementById('auth-password').value = '';
+      updateAuthUI(res.body);
+    })
+    .catch(() => {
+      showAuthError('Unable to reach the server. Please try again.');
+    })
+    .finally(() => {
+      setAuthButtonsDisabled(false);
+    });
 }
 
 function applyView(view) {
+  showSaveViewError(null);
   document.getElementById('days-filter').value = view.days || '30';
   document.getElementById('category-filter').value = view.category || '';
   document.getElementById('area-filter').value = view.area || '';
@@ -321,10 +416,20 @@ function renderSavedViews() {
 }
 
 function deleteView(index) {
-  savedViews.splice(index, 1);
-  sendJSON('/api/preferences', 'PUT', { filters: { views: savedViews } }).then(() => {
-    renderSavedViews();
-  });
+  showSaveViewError(null);
+  const nextViews = savedViews.filter((_, idx) => idx !== index);
+  sendJSON('/api/preferences', 'PUT', { filters: { views: nextViews } })
+    .then(res => {
+      if (!res.ok) {
+        showSaveViewError(res.body.error || 'Could not delete saved view.');
+        return;
+      }
+      savedViews = nextViews;
+      renderSavedViews();
+    })
+    .catch(() => {
+      showSaveViewError('Unable to reach the server. Could not delete saved view.');
+    });
 }
 
 function loadSavedPreferences() {
@@ -342,26 +447,21 @@ function loadSavedPreferences() {
     });
 }
 
-document.getElementById('login-btn').addEventListener('click', () => handleAuth('/api/login'));
-document.getElementById('signup-btn').addEventListener('click', () => handleAuth('/api/register'));
-
-document.getElementById('logout-btn').addEventListener('click', () => {
-  sendJSON('/api/logout', 'POST').then(() => updateAuthUI(null));
-});
-
-document.getElementById('save-prefs-btn').addEventListener('click', () => {
+function saveCurrentView() {
+  const saveBtn = document.getElementById('save-prefs-btn');
   const nameInput = document.getElementById('preset-name');
   const areaSelect = document.getElementById('area-filter');
   const selectedOpt = areaSelect.selectedOptions[0];
   const areaName = (selectedOpt && selectedOpt.dataset.name) ? selectedOpt.dataset.name : 'All SF';
-  const catName = document.getElementById('category-filter').value || 'All Categories';
+  const catValue = document.getElementById('category-filter').value;
+  const catName = catValue || 'All Categories';
   const days = document.getElementById('days-filter').value;
   const center = map.getCenter();
 
   const newView = {
     name: nameInput.value.trim() || `${areaName} (${catName})`,
     days,
-    category: document.getElementById('category-filter').value,
+    category: catValue,
     area: areaSelect.value,
     areaName,
     lat: Number(center.lat.toFixed(6)),
@@ -369,18 +469,63 @@ document.getElementById('save-prefs-btn').addEventListener('click', () => {
     zoom: map.getZoom()
   };
 
-  savedViews.unshift(newView);
-  sendJSON('/api/preferences', 'PUT', { filters: { views: savedViews } }).then(res => {
-    if (!res.ok) {
-      alert(res.body.error || 'Log in first to save views.');
-      return;
-    }
-    nameInput.value = '';
-    renderSavedViews();
+  const existingDuplicate = findDuplicateView(newView);
+  if (existingDuplicate) {
+    showSaveViewError(
+      `A saved map for "Last ${days}d | ${catName} | ${areaName}" already exists as "${existingDuplicate.name}". Change the timeframe, category, or neighborhood to save a new view.`
+    );
+    return;
+  }
+
+  showSaveViewError(null);
+  if (saveBtn) saveBtn.disabled = true;
+
+  const nextViews = [newView, ...savedViews];
+  sendJSON('/api/preferences', 'PUT', { filters: { views: nextViews } })
+    .then(res => {
+      if (!res.ok) {
+        showSaveViewError(res.body.error || 'Log in first to save views.');
+        return;
+      }
+      savedViews = nextViews;
+      nameInput.value = '';
+      renderSavedViews();
+    })
+    .catch(() => {
+      showSaveViewError('Unable to reach the server. Please try again.');
+    })
+    .finally(() => {
+      if (saveBtn) saveBtn.disabled = false;
+    });
+}
+
+document.getElementById('login-btn').addEventListener('click', () => handleAuth('/api/login'));
+document.getElementById('signup-btn').addEventListener('click', () => handleAuth('/api/register'));
+
+['auth-username', 'auth-password'].forEach(id => {
+  const input = document.getElementById(id);
+  input.addEventListener('input', () => showAuthError(null));
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') handleAuth('/api/login');
   });
 });
 
-// 6. Neighborhood Forum: Posts (CRUD) & Comments (CRUD + Voting)
+document.getElementById('logout-btn').addEventListener('click', () => {
+  sendJSON('/api/logout', 'POST').then(() => updateAuthUI(null));
+});
+
+document.getElementById('save-prefs-btn').addEventListener('click', saveCurrentView);
+
+const presetNameInput = document.getElementById('preset-name');
+presetNameInput.addEventListener('input', () => showSaveViewError(null));
+presetNameInput.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    saveCurrentView();
+  }
+});
+
+// 6. Neighborhood Forum: Posts (CRUD) & Comments (CRUD + Toggleable Voting)
 function loadForumPosts(areaId) {
   const forumSection = document.getElementById('forum-section');
   const forumHint = document.getElementById('forum-hint');
@@ -406,7 +551,7 @@ function loadForumPosts(areaId) {
   forumSection.style.display = 'block';
 
   fetch(`/api/areas/${areaId}/posts`, { cache: 'no-store' })
-    .then(res => res.json())
+    .then(res => (res.ok ? res.json() : []))
     .then(posts => {
       postsList.innerHTML = Array.isArray(posts) && posts.length
         ? posts.map(p => {
@@ -446,8 +591,8 @@ function startEditPost(postId) {
   if (!editBox || !titleEl || !bodyEl) return;
 
   editBox.innerHTML = `
-    <input type="text" id="edit-post-title-${postId}" placeholder="Post title" />
-    <textarea id="edit-post-body-${postId}" rows="2" placeholder="Post details"></textarea>
+    <input type="text" id="edit-post-title-${postId}" placeholder="Post title" maxlength="150" />
+    <textarea id="edit-post-body-${postId}" rows="2" placeholder="Post details" maxlength="3000"></textarea>
     <div>
       <button type="button" class="small-btn" onclick="saveEditPost(${postId})">Save</button>
       <button type="button" class="secondary small-btn" onclick="cancelEdit('post-edit-box-${postId}')">Cancel</button>
@@ -508,14 +653,21 @@ function loadComments(postId) {
   container.style.display = 'block';
 
   fetch(`/api/posts/${postId}`, { cache: 'no-store' })
-    .then(res => res.json())
+    .then(res => (res.ok ? res.json() : null))
     .then(post => {
+      if (!post) return;
       const comments = Array.isArray(post.comments) ? post.comments : [];
       const btn = document.getElementById(`comment-btn-${postId}`);
       if (btn) btn.textContent = `Comments (${comments.length})`;
 
       const listHtml = comments.length
         ? comments.map(c => {
+            const myVote = Number(c.my_vote) || 0;
+            const nextUp = myVote === 1 ? 0 : 1;
+            const nextDown = myVote === -1 ? 0 : -1;
+            const upClass = myVote === 1 ? 'small-btn vote-active' : 'small-btn';
+            const downClass = myVote === -1 ? 'secondary small-btn vote-active' : 'secondary small-btn';
+
             const ownerButtons = isOwner(c)
               ? `<button type="button" class="secondary small-btn" onclick="startEditComment(${c.id}, ${postId})">Edit</button>` +
                 `<button type="button" class="danger small-btn" onclick="deleteComment(${c.id}, ${postId})">Delete</button>`
@@ -526,8 +678,8 @@ function loadComments(postId) {
                 <strong>${escapeHTML(c.username)}:</strong>
                 <span id="comment-body-${c.id}">${escapeHTML(c.body)}</span><br>
                 <small>Score: ${c.score ?? 0}</small>
-                <button type="button" class="small-btn" onclick="voteComment(${c.id}, 1, ${postId})">Up</button>
-                <button type="button" class="secondary small-btn" onclick="voteComment(${c.id}, -1, ${postId})">Down</button>
+                <button type="button" class="${upClass}" onclick="voteComment(${c.id}, ${nextUp}, ${postId})">Up</button>
+                <button type="button" class="${downClass}" onclick="voteComment(${c.id}, ${nextDown}, ${postId})">Down</button>
                 ${ownerButtons}
                 <div id="comment-edit-box-${c.id}" class="inline-edit" style="display: none;"></div>
               </div>
@@ -538,7 +690,7 @@ function loadComments(postId) {
       container.innerHTML =
         listHtml +
         `<div class="row" style="margin-top: 6px;">` +
-        `<input type="text" id="reply-input-${postId}" placeholder="Write a comment..." style="margin-bottom: 0;" />` +
+        `<input type="text" id="reply-input-${postId}" placeholder="Write a comment..." maxlength="2000" style="margin-bottom: 0;" onkeydown="if (event.key === 'Enter') submitComment(${postId})" />` +
         `<button type="button" class="small-btn" style="margin: 0;" onclick="submitComment(${postId})">Reply</button>` +
         `</div>`;
     });
@@ -550,7 +702,7 @@ function startEditComment(commentId, postId) {
   if (!editBox || !bodyEl) return;
 
   editBox.innerHTML = `
-    <input type="text" id="edit-comment-input-${commentId}" placeholder="Edit your comment" />
+    <input type="text" id="edit-comment-input-${commentId}" placeholder="Edit your comment" maxlength="2000" onkeydown="if (event.key === 'Enter') saveEditComment(${commentId}, ${postId})" />
     <div>
       <button type="button" class="small-btn" onclick="saveEditComment(${commentId}, ${postId})">Save</button>
       <button type="button" class="secondary small-btn" onclick="cancelEdit('comment-edit-box-${commentId}')">Cancel</button>
@@ -642,14 +794,17 @@ document.getElementById('post-form').addEventListener('submit', (e) => {
 
 // 7. Filter Listeners & Ordered Startup
 document.getElementById('days-filter').addEventListener('change', () => {
+  showSaveViewError(null);
   loadIncidents({ fitToResults: true });
 });
 
 document.getElementById('category-filter').addEventListener('change', () => {
+  showSaveViewError(null);
   loadIncidents({ fitToResults: true });
 });
 
 document.getElementById('area-filter').addEventListener('change', (e) => {
+  showSaveViewError(null);
   const areaId = e.target.value;
   const target = getSelectedAreaTarget();
 

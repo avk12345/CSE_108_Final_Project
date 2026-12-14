@@ -64,6 +64,11 @@
       cursor: pointer;
     }
 
+    button:disabled {
+      opacity: 0.65;
+      cursor: not-allowed;
+    }
+
     button.secondary {
       background: #4b5563;
     }
@@ -77,6 +82,16 @@
       padding: 4px 8px;
       font-size: 0.8rem;
       margin: 4px 4px 0 0;
+    }
+
+    button.vote-active {
+      background: #1d4ed8;
+      box-shadow: inset 0 0 0 2px #93c5fd;
+    }
+
+    button.secondary.vote-active {
+      background: #111827;
+      box-shadow: inset 0 0 0 2px #9ca3af;
     }
 
     .row {
@@ -128,6 +143,24 @@
       font-size: 0.85rem;
     }
 
+    .auth-error {
+      margin-top: 6px;
+      padding: 8px;
+      border-radius: 6px;
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+      color: #b91c1c;
+      font-size: 0.82rem;
+      line-height: 1.4;
+    }
+
+    .status-line {
+      display: block;
+      margin-top: 2px;
+      font-size: 0.8rem;
+      color: #4b5563;
+    }
+
     small {
       color: #6b7280;
     }
@@ -143,12 +176,13 @@
       <h3>Account</h3>
 
       <div id="logged-out-view">
-        <input type="text" id="auth-username" placeholder="Username (3-20 chars)" />
-        <input type="password" id="auth-password" placeholder="Password (min 8 chars)" />
+        <input type="text" id="auth-username" placeholder="Username (3-20 chars)" autocomplete="username" />
+        <input type="password" id="auth-password" placeholder="Password (min 8 chars)" autocomplete="current-password" />
         <div class="row">
           <button type="button" id="login-btn">Log In</button>
           <button type="button" id="signup-btn" class="secondary">Register</button>
         </div>
+        <div id="auth-error" class="auth-error" role="alert" style="display: none;"></div>
       </div>
 
       <div id="logged-in-view" style="display: none;">
@@ -180,6 +214,8 @@
         <option value="">All Neighborhoods</option>
       </select>
 
+      <small id="incident-count" class="status-line"></small>
+
       <!-- Unlocked only when logged in -->
       <div id="saved-views-section" style="display: none; margin-top: 10px; border-top: 1px solid #e5e7eb; padding-top: 10px;">
         <label for="preset-name"><small>My Saved Maps</small></label>
@@ -187,6 +223,7 @@
           <input type="text" id="preset-name" placeholder="Name this view (optional)" style="margin-bottom: 0;" />
           <button type="button" id="save-prefs-btn" style="width: auto; margin-bottom: 0;">Save</button>
         </div>
+        <div id="save-view-error" class="auth-error" role="alert" style="display: none;"></div>
         <div id="saved-views-list" style="margin-top: 10px;"></div>
       </div>
 
@@ -208,8 +245,8 @@
         </small>
 
         <form id="post-form" style="display: none;">
-          <input type="text" id="post-title" placeholder="Alert / Post Title" required />
-          <textarea id="post-body" rows="2" placeholder="Share local safety info..." required></textarea>
+          <input type="text" id="post-title" placeholder="Alert / Post Title" maxlength="150" required />
+          <textarea id="post-body" rows="2" placeholder="Share local safety info..." maxlength="3000" required></textarea>
           <button type="submit">Post to Neighborhood</button>
         </form>
 
@@ -221,6 +258,6 @@
   <div id="map"></div>
 
   <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
-  <script src="map.js?v=3"></script>
+  <script src="map.js?v=6"></script>
 </body>
 </html>
