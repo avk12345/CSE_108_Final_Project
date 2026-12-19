@@ -26,7 +26,7 @@ A full-stack web application that plots recent San Francisco Police Department (
 ## Project Structure
 
 ```text
-CSE_108_Final_Project/
+SF-Crime-Safety-Map/
 ├── db.js               # Initializes SQLite (app.db), foreign keys, tables, and indexes
 ├── server.js           # Express server: auth, SFPD queries, preferences, forum CRUD & voting
 ├── sync.js             # Pulls the last 30 days of geolocated SFPD reports into SQLite
@@ -127,8 +127,8 @@ Because `foreign_keys = ON` is active without `ON DELETE CASCADE`, `DELETE /api/
 Requires **Node.js 22+** (required by `better-sqlite3@13.2.0`; tested on Node `v24`).
 
 ```bash
-git clone [https://github.com/avk12345/CSE_108_Final_Project.git](https://github.com/avk12345/CSE_108_Final_Project.git)
-cd CSE_108_Final_Project
+git clone https://github.com/avk12345/SF-Crime-Safety-Map
+cd SF-Crime-Safety-Map
 npm install
 npm start
 ```
