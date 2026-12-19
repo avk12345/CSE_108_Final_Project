@@ -1,4 +1,4 @@
-# CSE 108 Final Project — SF Crime & Safety Map
+# SF Crime & Safety Map: Interactive SFPD Incident Tracker & Forum
 
 A full-stack web application that plots recent San Francisco Police Department (SFPD) incident reports on an interactive Leaflet map, paired with salted-password user accounts, multi-view saved map presets, and per-neighborhood discussion forums.
 
